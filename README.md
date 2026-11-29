@@ -1,8 +1,10 @@
-# Petik Universal API v1.19.0 (lihat PETIK-v1.19-LANGKAH.md, PETIK-v1.18-LANGKAH.md, PETIK-v1.17-LANGKAH.md)
+# Petik Universal API v1.21.1
 
-> **v1.19:** kode yang sama kini dijalankan sebagai dua service lewat `PETIK_ROLE`: `social` (semua kecuali YouTube) dan `youtube` (khusus YouTube dengan WARP + BgUtils). Detail dan cara pasang di `PETIK-v1.19-LANGKAH.md`. Bagian "Deploy lewat Render" di bawah berasal dari rilis lama; untuk versi ini ikuti file langkah v1.19.
+> **v1.21.1:** mempertahankan pemisahan dua service melalui `PETIK_ROLE` dan perbaikan restart YouTube v1.21.0. URL unduhan file-token kini memakai hostname Render milik service yang membuat token, agar file yang tersimpan di memori service YouTube tidak diarahkan ke service Universal (atau sebaliknya). Rincian: `PETIK-v1.21.1-PERUBAHAN.md`.
 
-Petik adalah backend publik berbasis FastAPI, yt-dlp, gallery-dl, Deno/EJS, BgUtils PO Token Provider, HTTPX, curl-cffi, dan FFmpeg. Rilis ini berfokus pada penghentian retry YouTube yang tersembunyi setelah HTTP 429. Resolver sosial, galeri campuran foto + video, kompatibilitas API, dan konfigurasi BgUtils v1.14 dipertahankan.
+> **Arsitektur:** `PETIK_ROLE=social` menangani semua platform selain YouTube; `PETIK_ROLE=youtube` khusus YouTube dengan WARP + BgUtils. Rincian pemisahan ada di `PETIK-v1.19-LANGKAH.md`; fitur restart server YouTube ada di `PETIK-v1.21-LANGKAH.md`.
+
+Petik adalah backend publik berbasis FastAPI, yt-dlp, gallery-dl, Deno/EJS, BgUtils PO Token Provider, HTTPX, curl-cffi, dan FFmpeg. v1.21.1 berfokus pada alamat file-token yang konsisten dengan service pembuatnya; fitur YouTube, dua role service, resolver sosial, dan galeri campuran foto + video tetap dipertahankan.
 
 ## Perubahan v1.15.0
 
