@@ -44,11 +44,24 @@ def no_rate_limit(monkeypatch):
     monkeypatch.setattr(api, "_rate_limited", lambda _key: False)
 
 
+def test_render_file_urls_use_the_current_service_host(monkeypatch):
+    from starlette.requests import Request
+
+    monkeypatch.setenv("RENDER_EXTERNAL_URL", "https://petik-yt-api.onrender.com")
+    monkeypatch.setenv("PUBLIC_BASE_URL", "https://petik-universal-api-masx.onrender.com")
+    request = Request({
+        "type": "http", "method": "GET", "scheme": "https", "path": "/",
+        "query_string": b"", "headers": [(b"host", b"petik-yt-api.onrender.com")],
+        "server": ("petik-yt-api.onrender.com", 443), "client": ("127.0.0.1", 12345),
+    })
+    assert api._base_url(request) == "https://petik-yt-api.onrender.com"
+
+
 def test_health_endpoint_and_version():
     response = client.get("/health")
     assert response.status_code == 200
     assert response.json()["status"] == "healthy"
-    assert response.json()["version"] == "1.21.0"
+    assert response.json()["version"] == "1.21.1"
     assert "javascriptRuntime" in response.json()
     assert response.json()["youtubePoTokenProvider"] == "bgutil-http"
     assert isinstance(response.json()["youtubePoTokenProviderReady"], bool)
@@ -559,6 +572,8 @@ def test_generic_gallery_endpoint_reports_partial_extractor_result(monkeypatch, 
 
 def test_gallery_download_individual_files_endpoint(monkeypatch, tmp_path):
     no_rate_limit(monkeypatch)
+    monkeypatch.setenv("RENDER_EXTERNAL_URL", "https://petik-universal-api-masx.onrender.com")
+    monkeypatch.setenv("PUBLIC_BASE_URL", "https://petik-universal-api-i3u5.onrender.com")
     def fake_gallery(_url, _indices):
         folder = tmp_path / "gallery-job-individual"
         folder.mkdir()
@@ -580,6 +595,7 @@ def test_gallery_download_individual_files_endpoint(monkeypatch, tmp_path):
     assert body["status"] == "ready"
     assert body["count"] == 2
     for item in body["files"]:
+        assert item["url"].startswith("https://petik-universal-api-masx.onrender.com/api/file/")
         file_response = client.get(item["url"])
         assert file_response.status_code == 200
 
@@ -818,7 +834,7 @@ def test_instagram_public_fallback_uses_anonymous_graphql_session(monkeypatch):
 
 def test_health_reports_gallery_and_public_fallback_capabilities():
     body = client.get("/health").json()
-    assert body["version"] == "1.21.0"
+    assert body["version"] == "1.21.1"
     assert body["youtubeClientFallbacks"] in (
         ["tv_samsung", "visionos", "web", "web_embedded"],
         ["tv_samsung", "visionos", "web", "mweb", "web_embedded"],
@@ -1533,7 +1549,7 @@ def test_bgutil_provider_status_rejects_version_mismatch(monkeypatch):
 
 def test_health_exposes_v111_youtube_diagnostics_without_sensitive_fields():
     payload = client.get("/health").json()
-    assert payload["version"] == "1.21.0"
+    assert payload["version"] == "1.21.1"
     assert "youtubePoTokenTelemetryAvailable" in payload
     assert payload["youtubeForceIPv4"] is True
     assert payload["youtubeWpc"]["runtimeEnabled"] is False
