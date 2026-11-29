@@ -48,7 +48,7 @@ def test_health_endpoint_and_version():
     response = client.get("/health")
     assert response.status_code == 200
     assert response.json()["status"] == "healthy"
-    assert response.json()["version"] == "1.19.0"
+    assert response.json()["version"] == "1.20.0"
     assert "javascriptRuntime" in response.json()
     assert response.json()["youtubePoTokenProvider"] == "bgutil-http"
     assert isinstance(response.json()["youtubePoTokenProviderReady"], bool)
@@ -818,7 +818,7 @@ def test_instagram_public_fallback_uses_anonymous_graphql_session(monkeypatch):
 
 def test_health_reports_gallery_and_public_fallback_capabilities():
     body = client.get("/health").json()
-    assert body["version"] == "1.19.0"
+    assert body["version"] == "1.20.0"
     assert body["youtubeClientFallbacks"] in (
         ["tv_samsung", "visionos", "web", "web_embedded"],
         ["tv_samsung", "visionos", "web", "mweb", "web_embedded"],
@@ -1533,7 +1533,7 @@ def test_bgutil_provider_status_rejects_version_mismatch(monkeypatch):
 
 def test_health_exposes_v111_youtube_diagnostics_without_sensitive_fields():
     payload = client.get("/health").json()
-    assert payload["version"] == "1.19.0"
+    assert payload["version"] == "1.20.0"
     assert "youtubePoTokenTelemetryAvailable" in payload
     assert payload["youtubeForceIPv4"] is True
     assert payload["youtubeWpc"]["runtimeEnabled"] is False
@@ -2461,3 +2461,43 @@ def test_health_and_root_report_role():
     assert isinstance(health["services"], list) and health["services"]
     root = client.get("/").json()["cobalt"]
     assert root["role"] == health["role"]
+
+
+# --- v1.20: rotasi identitas WARP ---
+
+def test_burn_local_warp_proxy_signals_rotation(tmp_path, monkeypatch):
+    monkeypatch.setattr(api, "WARP_STATE_DIR", tmp_path)
+    monkeypatch.setenv("YOUTUBE_WARP_ACTIVE", "1")
+    api._burn_youtube_proxy("socks5h://127.0.0.1:40001")
+    assert (tmp_path / "rotate-40001").exists()
+
+
+def test_burn_custom_proxy_does_not_signal_rotation(tmp_path, monkeypatch):
+    monkeypatch.setattr(api, "WARP_STATE_DIR", tmp_path)
+    monkeypatch.setenv("YOUTUBE_WARP_ACTIVE", "1")
+    api._burn_youtube_proxy("socks5h://proxy.example.com:1080")
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_warp_signal_noop_without_warp(tmp_path, monkeypatch):
+    monkeypatch.setattr(api, "WARP_STATE_DIR", tmp_path)
+    monkeypatch.delenv("YOUTUBE_WARP_ACTIVE", raising=False)
+    api._warp_signal("active")
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_warp_rotation_status_reads_rotator_file(tmp_path, monkeypatch):
+    monkeypatch.setattr(api, "WARP_STATE_DIR", tmp_path)
+    monkeypatch.setenv("YOUTUBE_WARP_ACTIVE", "1")
+    monkeypatch.delenv("WARP_ROTATE_ENABLED", raising=False)
+    (tmp_path / "rotate-status.json").write_text('{"intervalSeconds":600,"rotations":3,"failures":1,"lastRotationEpoch":10,"secret":"x"}')
+    status = api._warp_rotation_status()
+    assert status["enabled"] is True and status["rotations"] == 3 and status["failures"] == 1
+    assert "secret" not in status
+    monkeypatch.setenv("WARP_ROTATE_ENABLED", "0")
+    assert api._warp_rotation_status() == {"enabled": False}
+
+
+def test_health_exposes_warp_rotation_block():
+    body = client.get("/health").json()
+    assert "youtubeWarpRotation" in body and "enabled" in body["youtubeWarpRotation"]
