@@ -48,7 +48,7 @@ def test_health_endpoint_and_version():
     response = client.get("/health")
     assert response.status_code == 200
     assert response.json()["status"] == "healthy"
-    assert response.json()["version"] == "1.20.0"
+    assert response.json()["version"] == "1.21.0"
     assert "javascriptRuntime" in response.json()
     assert response.json()["youtubePoTokenProvider"] == "bgutil-http"
     assert isinstance(response.json()["youtubePoTokenProviderReady"], bool)
@@ -818,7 +818,7 @@ def test_instagram_public_fallback_uses_anonymous_graphql_session(monkeypatch):
 
 def test_health_reports_gallery_and_public_fallback_capabilities():
     body = client.get("/health").json()
-    assert body["version"] == "1.20.0"
+    assert body["version"] == "1.21.0"
     assert body["youtubeClientFallbacks"] in (
         ["tv_samsung", "visionos", "web", "web_embedded"],
         ["tv_samsung", "visionos", "web", "mweb", "web_embedded"],
@@ -1533,7 +1533,7 @@ def test_bgutil_provider_status_rejects_version_mismatch(monkeypatch):
 
 def test_health_exposes_v111_youtube_diagnostics_without_sensitive_fields():
     payload = client.get("/health").json()
-    assert payload["version"] == "1.20.0"
+    assert payload["version"] == "1.21.0"
     assert "youtubePoTokenTelemetryAvailable" in payload
     assert payload["youtubeForceIPv4"] is True
     assert payload["youtubeWpc"]["runtimeEnabled"] is False
@@ -2501,3 +2501,75 @@ def test_warp_rotation_status_reads_rotator_file(tmp_path, monkeypatch):
 def test_health_exposes_warp_rotation_block():
     body = client.get("/health").json()
     assert "youtubeWarpRotation" in body and "enabled" in body["youtubeWarpRotation"]
+
+
+# --- v1.21: restart server YouTube dari web ---
+
+@pytest.fixture
+def restart_env(monkeypatch):
+    import time as _time
+    called = []
+    monkeypatch.setattr(api, "_terminate_process", lambda: called.append(1))
+    monkeypatch.setattr(api, "RESTART_DELAY_SECONDS", 0.01)
+    monkeypatch.setattr(api, "_restart_scheduled", False)
+    monkeypatch.setattr(api, "SERVICE_ROLE", "youtube")
+    monkeypatch.setattr(api, "APP_STARTED_MONOTONIC", _time.monotonic() - 1000)
+    monkeypatch.delenv("YOUTUBE_RESTART_TOKEN", raising=False)
+    return called
+
+
+def _mark_youtube_block(code="bot_check"):
+    api._update_youtube_diagnostics(lastOutcome="failed", lastErrorCode=code)
+
+
+def test_restart_refused_without_recent_youtube_block(restart_env):
+    api._update_youtube_diagnostics(lastOutcome="success", lastErrorCode=None)
+    response = client.post("/api/youtube/restart")
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "restart.not_needed"
+    assert restart_env == []
+
+
+def test_restart_accepted_after_bot_check_and_returns_boot_id(restart_env):
+    import time as _time
+    _mark_youtube_block("bot_check")
+    response = client.post("/api/youtube/restart")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "restarting" and body["bootId"] == api.BOOT_ID
+    _time.sleep(0.2)
+    assert restart_env == [1]
+
+
+def test_restart_refused_when_process_just_started(restart_env, monkeypatch):
+    import time as _time
+    monkeypatch.setattr(api, "APP_STARTED_MONOTONIC", _time.monotonic() - 5)
+    _mark_youtube_block("http_429")
+    response = client.post("/api/youtube/restart")
+    assert response.status_code == 409 and response.json()["error"]["code"] == "restart.too_soon"
+
+
+def test_restart_refused_from_foreign_origin(restart_env):
+    _mark_youtube_block()
+    response = client.post("/api/youtube/restart", headers={"Origin": "https://evil.example"})
+    assert response.status_code == 403
+
+
+def test_restart_refused_on_social_role(restart_env, monkeypatch):
+    monkeypatch.setattr(api, "SERVICE_ROLE", "social")
+    _mark_youtube_block()
+    assert client.post("/api/youtube/restart").status_code == 400
+
+
+def test_restart_token_allows_forced_restart_and_rejects_wrong_token(restart_env, monkeypatch):
+    monkeypatch.setenv("YOUTUBE_RESTART_TOKEN", "rahasia")
+    api._update_youtube_diagnostics(lastOutcome="success", lastErrorCode=None)
+    assert client.post("/api/youtube/restart", headers={"X-Petik-Restart-Token": "salah"}).status_code == 403
+    assert client.post("/api/youtube/restart", headers={"X-Petik-Restart-Token": "rahasia"}).status_code == 200
+
+
+def test_health_exposes_boot_id_without_token_value(monkeypatch):
+    monkeypatch.setenv("YOUTUBE_RESTART_TOKEN", "rahasia")
+    body = client.get("/health").json()
+    assert body["bootId"] == api.BOOT_ID and body["restartTokenConfigured"] is True
+    assert "rahasia" not in json.dumps(body)
