@@ -1,58 +1,4 @@
-# Petik Universal API v1.19.0
-
-Rilis ini mempertahankan kontrak API v1.18.0 dan fokus pada pengamanan diagnostik, stabilitas tunnel, manajemen resource, dan kesiapan ARM64.
-
-## Perubahan v1.19.0
-
-- `/health` sekarang hanya mengembalikan liveness, versi, dan engine. Render dan website dapat memakainya tanpa membuka detail runtime.
-- Detail lengkap dipindahkan ke `GET /api/diagnostics/health` dan memerlukan `Authorization: Bearer <DIAGNOSTICS_ADMIN_TOKEN>`.
-- `GET /api/diagnostics/youtube-network` juga memerlukan token admin, menggunakan proxy YouTube yang dipilih saat tersedia, dan tidak pernah mengubah cooldown global saat probe mendapat HTTP 429.
-- Kegagalan koneksi SOCKS/WARP menandai tunnel bermasalah sementara dan mencoba tunnel lain. `start.sh` juga menjalankan watchdog yang memeriksa dan memulihkan proses wireproxy.
-- Slot YouTube terpisah dari slot sosial, dengan antrean terbatas (`YOUTUBE_QUEUE_MAX_WAITERS`, default 2; batas tunggu 10 detik) dan timeout lock internal (`YOUTUBE_ATTEMPT_LOCK_TIMEOUT_SECONDS`, default 2 detik). Tahap `queued` dikirim melalui `/api/progress` untuk unduhan tunggal.
-- Selector video YouTube mengutamakan H.264/AVC + AAC dalam MP4/M4A agar lebih sesuai dengan Safari/iPhone, lalu menggunakan fallback format sebelumnya jika kombinasi tersebut tidak tersedia.
-- Janitor membersihkan file kedaluwarsa dan state rate-limit/progress/cache yang usang. `MAX_TEMP_STORAGE_MB` membatasi ukuran file sementara yang boleh didaftarkan untuk diunduh.
-- Header IP forwarding hanya dipercaya bila `TRUSTED_PROXY_COUNT` atau `TRUST_CF_CONNECTING_IP=1` dikonfigurasi secara sadar.
-- Docker memakai multi-stage build agar toolchain tidak masuk image runtime, memasang Deno 2.9.8 dan binary WARP dengan checksum SHA-256, serta menggunakan user non-root, `tini`, dan HEALTHCHECK.
-- GitHub Actions menambahkan tes offline serta build Docker `linux/amd64` dan `linux/arm64` tanpa push image.
-
-## Environment baru
-
-| Variable | Default / nilai Render | Fungsi |
-|---|---:|---|
-| `DIAGNOSTICS_ADMIN_TOKEN` | Tidak diatur | Token acak rahasia untuk endpoint diagnostik. Tanpa token, diagnostik tetap tertutup (404). Atur di dashboard hosting, jangan commit. |
-| `TRUSTED_PROXY_COUNT` | Render: `1` | Jumlah hop proxy tepercaya yang menambahkan alamat ke ujung `X-Forwarded-For`. Set `0` jika aplikasi diakses langsung tanpa reverse proxy. |
-| `TRUST_CF_CONNECTING_IP` | `0` | Percayai `CF-Connecting-IP` hanya jika origin benar-benar dibatasi ke Cloudflare. |
-| `WGCF_ACCOUNT_0_TOML_B64` | Opsional | Identitas WARP tunnel slot 0 yang dipersistenkan sebagai secret Base64. `WGCF_ACCOUNT_TOML_B64` lama tetap kompatibel. |
-| `WGCF_ACCOUNT_1_TOML_B64` | Opsional | Identitas WARP tunnel slot 1 sebagai secret Base64 agar tidak perlu registrasi ulang setelah restart. |
-| `MAX_TEMP_STORAGE_MB` | `768` | Batas total file sementara yang boleh didaftarkan. |
-| `TEMP_JANITOR_ENABLED` | `1` | Aktifkan cleanup berkala. |
-| `TEMP_JANITOR_INTERVAL_SECONDS` | `300` | Interval cleanup 30–3600 detik. |
-| `YOUTUBE_ATTEMPT_LOCK_TIMEOUT_SECONDS` | `2` | Batas menunggu lock YouTube, 0.1–30 detik. |
-| `YOUTUBE_QUEUE_MAX_WAITERS` | `2` | Jumlah permintaan YouTube tambahan yang boleh menunggu slot aktif. `0` menonaktifkan antrean. |
-| `YOUTUBE_QUEUE_WAIT_SECONDS` | `10` | Batas waktu menunggu slot YouTube, 0–30 detik. |
-
-**Penting untuk VPS/Oracle:** set `TRUSTED_PROXY_COUNT=1` hanya jika reverse proxy menghapus header kiriman klien dan menambahkan IP klien tepercaya pada `X-Forwarded-For`. Untuk akses langsung, gunakan `0`. Jangan membuka endpoint diagnostik dengan token yang lemah.
-
-## Cara memeriksa diagnostik
-
-- Liveness publik: `GET /health`.
-- Detail operator: `GET /api/diagnostics/health` dengan header `Authorization: Bearer <token>`.
-- Probe jaringan YouTube: `GET /api/diagnostics/youtube-network` dengan header yang sama.
-- Probe diagnostik tidak mengubah cooldown download YouTube.
-
-## Uji otomatis dan batas verifikasi
-
-- `pytest`: kontrak API offline, simulasi proxy, health split, rate-limit, quota, selector codec.
-- GitHub Actions membangun image untuk amd64 dan ARM64. Hasil build hanya diketahui setelah workflow berjalan pada GitHub.
-- CI tidak menguji akses YouTube/Instagram/Facebook/Threads secara live, tidak menguji provider BgUtils melalui jaringan hosting, dan tidak menguji Safari iPhone. Semua itu tetap membutuhkan deployment nyata.
-
-## Catatan kompatibilitas
-
-Kontrak endpoint publik tetap: `/health`, `POST /api/inspect`, `POST /api/download`, `POST /api/gallery/download`, `GET /api/progress`, dan `GET /api/file/{token}`. Seluruh fungsi foto/video campuran, ZIP, preview, dan progress dari v1.18 tetap dipertahankan.
-
----
-
-## Riwayat v1.18.0 (lihat PETIK-v1.18-LANGKAH.md dan PETIK-v1.17-LANGKAH.md)
+# Petik Universal API v1.18.0 (lihat PETIK-v1.18-LANGKAH.md dan PETIK-v1.17-LANGKAH.md)
 
 Petik adalah backend publik berbasis FastAPI, yt-dlp, gallery-dl, Deno/EJS, BgUtils PO Token Provider, HTTPX, curl-cffi, dan FFmpeg. Rilis ini berfokus pada penghentian retry YouTube yang tersembunyi setelah HTTP 429. Resolver sosial, galeri campuran foto + video, kompatibilitas API, dan konfigurasi BgUtils v1.14 dipertahankan.
 
@@ -97,7 +43,7 @@ Tes offline memeriksa konfigurasi retry khusus YouTube, memastikan retry platfor
 - `photoItems[]` tetap disediakan sebagai alias kompatibilitas foto-only untuk frontend lama. ID di `mediaItems` adalah ID yang harus dipakai pada endpoint unduhan campuran.
 - `POST /api/gallery/download`: menerima `url`, array `indices` berisi ID dari `mediaItems`, dan `zip`. `zip: true` mengembalikan ZIP campuran `petik-media.zip`; `zip: false` mengembalikan daftar file untuk dikirim satu per satu. Respons berisi `count`, `failedCount`, dan `failures`; pada unduhan langsung Meta, satu item gagal tidak membatalkan item lain yang berhasil.
 - `POST /api/download`: alur unduh video/audio tunggal tetap memakai pemilih kualitas lama.
-- `GET /health`: liveness publik ringan (status, versi, engine). Detail provider, resolver, resource, dan diagnostik hanya tersedia di `GET /api/diagnostics/health` dengan token admin.
+- `GET /health`: menampilkan versi API, ketersediaan gallery-dl, resolver media campuran, status provider PO Token YouTube, kecocokan versi plugin/server, dan batas jumlah/ukuran media.
 - `GET /` dan `POST /` tetap menyediakan kompatibilitas Cobalt yang sudah ada.
 
 Contoh ringkas respons galeri:
