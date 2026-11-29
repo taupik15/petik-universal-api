@@ -1,3 +1,9 @@
+# Petik v1.19: satu entri service dipakai bersama oleh kedua server (YouTube dan sosmed).
+# PETIK_ROLE sengaja sync:false: isi manual di dashboard Render per service
+#   server YouTube -> youtube, server sosmed -> social
+# Peran social otomatis mematikan WARP dan BgUtils di start.sh, jadi nilai di bawah aman untuk keduanya.
+# PUBLIC_BASE_URL sengaja tidak diisi.
+# Hanya acuan env. Bila nama service di Render berbeda (mis. petik-yt-api), deploy manual saja dan isi env lewat dashboard.
 services:
   - type: web
     name: petik-universal-api
@@ -6,6 +12,10 @@ services:
     dockerfilePath: ./Dockerfile
     healthCheckPath: /health
     envVars:
+      - key: PETIK_ROLE
+        sync: false
+      - key: ALLOWED_ORIGINS
+        value: "https://taupikh1.github.io,https://taupik15.github.io"
       - key: MAX_FILE_MB
         value: "140"
       - key: MAX_DURATION_SECONDS

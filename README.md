@@ -1,4 +1,6 @@
-# Petik Universal API v1.18.0 (lihat PETIK-v1.18-LANGKAH.md dan PETIK-v1.17-LANGKAH.md)
+# Petik Universal API v1.19.0 (lihat PETIK-v1.19-LANGKAH.md, PETIK-v1.18-LANGKAH.md, PETIK-v1.17-LANGKAH.md)
+
+> **v1.19:** kode yang sama kini dijalankan sebagai dua service lewat `PETIK_ROLE`: `social` (semua kecuali YouTube) dan `youtube` (khusus YouTube dengan WARP + BgUtils). Detail dan cara pasang di `PETIK-v1.19-LANGKAH.md`. Bagian "Deploy lewat Render" di bawah berasal dari rilis lama; untuk versi ini ikuti file langkah v1.19.
 
 Petik adalah backend publik berbasis FastAPI, yt-dlp, gallery-dl, Deno/EJS, BgUtils PO Token Provider, HTTPX, curl-cffi, dan FFmpeg. Rilis ini berfokus pada penghentian retry YouTube yang tersembunyi setelah HTTP 429. Resolver sosial, galeri campuran foto + video, kompatibilitas API, dan konfigurasi BgUtils v1.14 dipertahankan.
 
@@ -149,7 +151,7 @@ Pengunduh CDN menulis potongan data langsung ke file sementara agar tidak menamp
 
 ## Variabel lingkungan
 
-`PUBLIC_BASE_URL`, `ALLOWED_ORIGINS`, `MAX_FILE_MB`, `MAX_DURATION_SECONDS`, `FILE_TTL_SECONDS`, `MAX_CONCURRENT_DOWNLOADS`, `RATE_LIMIT_COUNT`, `RATE_LIMIT_WINDOW_SECONDS`, `TEMP_DIR`, `BGUTIL_POT_PROVIDER_ENABLED`, `BGUTIL_POT_PROVIDER_URL`, `BGUTIL_PROVIDER_PORT`, `BGUTIL_PROVIDER_START_TIMEOUT`, `BGUTIL_TELEMETRY_PORT`, `BGUTIL_TELEMETRY_URL`, `YOUTUBE_FORCE_IPV4`, `YOUTUBE_WPC_ENABLED` (harus bernilai `1` bersama plugin versi 1.1.2, Chromium, dan `YOUTUBE_POT_PROVIDER_MODE=wpc` untuk mengaktifkan WPC), `YOUTUBE_COOKIES_B64` (opsional; file cookies YouTube format Netscape yang di-Base64), `MAX_GALLERY_ITEMS`, `MAX_GALLERY_FILE_MB`, `MAX_GALLERY_VIDEO_MB`, dan `MAX_GALLERY_TOTAL_MB`.
+`PETIK_ROLE` (`youtube`/`social`/`all`), `PUBLIC_BASE_URL` (jangan diisi bila memakai dua service), `ALLOWED_ORIGINS`, `MAX_FILE_MB`, `MAX_DURATION_SECONDS`, `FILE_TTL_SECONDS`, `MAX_CONCURRENT_DOWNLOADS`, `RATE_LIMIT_COUNT`, `RATE_LIMIT_WINDOW_SECONDS`, `TEMP_DIR`, `BGUTIL_POT_PROVIDER_ENABLED`, `BGUTIL_POT_PROVIDER_URL`, `BGUTIL_PROVIDER_PORT`, `BGUTIL_PROVIDER_START_TIMEOUT`, `BGUTIL_TELEMETRY_PORT`, `BGUTIL_TELEMETRY_URL`, `YOUTUBE_FORCE_IPV4`, `YOUTUBE_WPC_ENABLED` (harus bernilai `1` bersama plugin versi 1.1.2, Chromium, dan `YOUTUBE_POT_PROVIDER_MODE=wpc` untuk mengaktifkan WPC), `YOUTUBE_COOKIES_B64` (opsional; file cookies YouTube format Netscape yang di-Base64), `MAX_GALLERY_ITEMS`, `MAX_GALLERY_FILE_MB`, `MAX_GALLERY_VIDEO_MB`, dan `MAX_GALLERY_TOTAL_MB`.
 
 ## Tes dan batas verifikasi
 

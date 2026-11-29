@@ -3,6 +3,30 @@
 # then start the Petik API. None of these helper ports are publicly exposed.
 set -u
 
+# --- Peran service (v1.19): youtube | social | all ---
+# PETIK_ROLE dibaca dulu; bila kosong, nama service Render yang memuat "yt"/"youtube"
+# otomatis menjadi youtube. Peran social tidak butuh WARP maupun BgUtils, jadi
+# keduanya dimatikan agar RAM Render Free (512 MB) tidak terbuang.
+ROLE="$(printf '%s' "${PETIK_ROLE:-}" | tr 'A-Z' 'a-z')"
+case "$ROLE" in
+  yt) ROLE=youtube ;;
+  sosmed) ROLE=social ;;
+  full) ROLE=all ;;
+  youtube|social|all) ;;
+  *)
+    case "$(printf '%s' "${RENDER_SERVICE_NAME:-}" | tr 'A-Z' 'a-z')" in
+      *youtube*|*yt*) ROLE=youtube ;;
+      *) ROLE=all ;;
+    esac
+    ;;
+esac
+export PETIK_ROLE="$ROLE"
+echo "[Petik] Peran service: $ROLE"
+if [ "$ROLE" = "social" ]; then
+  export YOUTUBE_WARP_ENABLED=0
+  export BGUTIL_POT_PROVIDER_ENABLED=0
+fi
+
 APP_DIR="/app"
 BGUTIL_DIR="/opt/bgutil-ytdlp-pot-provider/server"
 BGUTIL_PORT="${BGUTIL_PROVIDER_PORT:-4416}"

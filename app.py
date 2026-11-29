@@ -38,7 +38,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from yt_dlp import YoutubeDL
 
-APP_VERSION = "1.18.0"
+APP_VERSION = "1.19.0"
 MAX_GALLERY_ITEMS = max(1, min(30, int(os.getenv("MAX_GALLERY_ITEMS", "20"))))
 MAX_GALLERY_SOURCE_ITEMS = MAX_GALLERY_ITEMS * 2  # Mixed carousels can contain video entries between photos.
 MAX_GALLERY_FILE_BYTES = int(os.getenv("MAX_GALLERY_FILE_MB", "20")) * 1024 * 1024
@@ -63,11 +63,37 @@ PREVIEW_RATE_COUNT = max(30, int(os.getenv("PREVIEW_RATE_COUNT", "240")))
 TEMP_ROOT = Path(os.getenv("TEMP_DIR", "/tmp/petik-media"))
 TEMP_ROOT.mkdir(parents=True, exist_ok=True)
 
-SERVICES = [
+ALL_SERVICES = [
     "youtube", "instagram", "facebook", "tiktok", "twitter",
     "reddit", "vimeo", "pinterest", "soundcloud", "telegram", "threads", "snapchat",
     "dailymotion", "linkedin",
 ]
+
+
+def _service_role() -> str:
+    """Peran instans ini: "youtube" (hanya YouTube), "social" (semua kecuali
+    YouTube) atau "all" (semua, perilaku lama).
+
+    Dibaca dari PETIK_ROLE. Bila kosong, nama service Render yang memuat "yt"
+    atau "youtube" otomatis menjadi peran youtube; selain itu "all".
+    """
+    raw = (os.getenv("PETIK_ROLE") or "").strip().lower()
+    aliases = {"youtube": "youtube", "yt": "youtube", "social": "social", "sosmed": "social", "all": "all", "full": "all"}
+    if raw in aliases:
+        return aliases[raw]
+    name = (os.getenv("RENDER_SERVICE_NAME") or "").strip().lower()
+    if "youtube" in name or "yt" in name:
+        return "youtube"
+    return "all"
+
+
+SERVICE_ROLE = _service_role()
+if SERVICE_ROLE == "youtube":
+    SERVICES = ["youtube"]
+elif SERVICE_ROLE == "social":
+    SERVICES = [item for item in ALL_SERVICES if item != "youtube"]
+else:
+    SERVICES = list(ALL_SERVICES)
 
 HOSTS = {
     "youtube.com", "youtu.be", "youtube-nocookie.com",
@@ -562,6 +588,11 @@ def _normalise_and_validate(raw_url: str) -> tuple[str, str]:
         platform = "dailymotion"
     elif host == "linkedin.com" or host.endswith(".linkedin.com"):
         platform = "linkedin"
+    # Pemisahan server: YouTube hanya di instans YouTube, sisanya di instans sosmed.
+    if SERVICE_ROLE == "social" and platform == "youtube":
+        raise ValueError("Tautan YouTube ditangani server khusus YouTube Petik, bukan server ini.")
+    if SERVICE_ROLE == "youtube" and platform != "youtube":
+        raise ValueError("Server ini khusus YouTube. Platform lain ditangani server sosmed Petik.")
     return value, platform
 
 
@@ -643,7 +674,7 @@ def _bgutil_provider_status() -> dict:
         try:
             request = urllib.request.Request(
                 f"{base_url}/ping",
-                headers={"User-Agent": "Petik-Health/1.18.0"},
+                headers={"User-Agent": "Petik-Health/1.19.0"},
             )
             with urllib.request.urlopen(request, timeout=1.2) as response:
                 payload = json.loads(response.read(4096).decode("utf-8", errors="replace"))
@@ -656,7 +687,7 @@ def _bgutil_provider_status() -> dict:
         try:
             request = urllib.request.Request(
                 f"{telemetry_url}/stats",
-                headers={"User-Agent": "Petik-Health/1.18.0"},
+                headers={"User-Agent": "Petik-Health/1.19.0"},
             )
             with urllib.request.urlopen(request, timeout=0.8) as response:
                 candidate = json.loads(response.read(4096).decode("utf-8", errors="replace"))
@@ -3395,13 +3426,20 @@ def _run_download(url: str, platform: str, mode: str, quality: str, request: Req
 
 @app.get("/")
 def server_info(request: Request):
+    features = ["inspect", "quality-picker", "audio-mp3"]
+    if SERVICE_ROLE != "social":
+        features.append("youtube-po-token-provider")
+    if SERVICE_ROLE != "youtube":
+        features += ["mixed-media-gallery", "multi-media-selection", "mixed-media-zip-download", "threads-public-photo-video-gallery"]
+    features.append("temporary-tunnel")
     return {
         "cobalt": {
             "version": f"petik-universal-{APP_VERSION}",
             "url": _base_url(request),
+            "role": SERVICE_ROLE,
             "services": SERVICES,
             "durationLimit": MAX_DURATION_SECONDS,
-            "features": ["inspect", "quality-picker", "audio-mp3", "youtube-po-token-provider", "mixed-media-gallery", "multi-media-selection", "mixed-media-zip-download", "threads-public-photo-video-gallery", "temporary-tunnel"],
+            "features": features,
         },
         "git": {"remote": "Petik Universal Extractor"},
     }
@@ -3456,6 +3494,8 @@ def health():
         "success": True,
         "status": "healthy",
         "version": APP_VERSION,
+        "role": SERVICE_ROLE,
+        "services": SERVICES,
         "engine": "yt-dlp+gallery-dl+ffmpeg+pot-providers",
         "youtubePoTokenProvider": effective_provider,
         "youtubePoTokenProviderMode": provider_mode,
@@ -3641,7 +3681,7 @@ def youtube_network_diagnostics(request: Request):
         try:
             req = urllib.request.Request(
                 target,
-                headers={"User-Agent": "Mozilla/5.0 Petik-Network-Diagnostic/1.18.0", "Accept": "*/*"},
+                headers={"User-Agent": "Mozilla/5.0 Petik-Network-Diagnostic/1.19.0", "Accept": "*/*"},
                 method="GET",
             )
             with urllib.request.urlopen(req, timeout=8) as response:
