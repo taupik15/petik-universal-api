@@ -44,54 +44,21 @@ def no_rate_limit(monkeypatch):
     monkeypatch.setattr(api, "_rate_limited", lambda _key: False)
 
 
-def diagnostic_get(path="/api/diagnostics/health"):
-    """Access operator diagnostics in tests without persisting a real secret."""
-    import os
-    previous = os.environ.get("DIAGNOSTICS_ADMIN_TOKEN")
-    os.environ["DIAGNOSTICS_ADMIN_TOKEN"] = "offline-test-admin-token"
-    try:
-        return client.get(path, headers={"Authorization": "Bearer offline-test-admin-token"})
-    finally:
-        if previous is None:
-            os.environ.pop("DIAGNOSTICS_ADMIN_TOKEN", None)
-        else:
-            os.environ["DIAGNOSTICS_ADMIN_TOKEN"] = previous
-
-
 def test_health_endpoint_and_version():
     response = client.get("/health")
     assert response.status_code == 200
     assert response.json()["status"] == "healthy"
-    assert response.json()["version"] == "1.19.0"
-    details = diagnostic_get("/api/diagnostics/health").json()
-    assert "javascriptRuntime" in details
-    assert details["youtubePoTokenProvider"] == "bgutil-http"
-    assert isinstance(details["youtubePoTokenProviderReady"], bool)
-    assert details["mixedMediaAvailable"] is True
-    assert details["maxGalleryVideoMB"] >= 1
-    policy = details["youtubeRequestPolicy"]
+    assert response.json()["version"] == "1.18.0"
+    assert "javascriptRuntime" in response.json()
+    assert response.json()["youtubePoTokenProvider"] == "bgutil-http"
+    assert isinstance(response.json()["youtubePoTokenProviderReady"], bool)
+    assert response.json()["mixedMediaAvailable"] is True
+    assert response.json()["maxGalleryVideoMB"] >= 1
+    policy = response.json()["youtubeRequestPolicy"]
     assert policy["retries"] == 0
     assert policy["extractorRetries"] == 0
     assert policy["fragmentRetries"] == 0
     assert policy["concurrentFragments"] == 1
-
-
-def test_public_health_is_lightweight_and_admin_diagnostics_are_protected(monkeypatch):
-    monkeypatch.delenv("DIAGNOSTICS_ADMIN_TOKEN", raising=False)
-    public = client.get("/health")
-    assert public.status_code == 200
-    assert public.json() == {
-        "success": True, "status": "healthy", "version": "1.19.0",
-        "engine": "petik-universal-api",
-    }
-    assert client.get("/api/diagnostics/health").status_code == 404
-    assert client.get("/api/diagnostics/youtube-network").status_code == 404
-    monkeypatch.setenv("DIAGNOSTICS_ADMIN_TOKEN", "private-test-token")
-    denied = client.get("/api/diagnostics/health", headers={"Authorization": "Bearer wrong"})
-    assert denied.status_code == 404
-    allowed = client.get("/api/diagnostics/health", headers={"Authorization": "Bearer private-test-token"})
-    assert allowed.status_code == 200
-    assert "youtubeDiagnostics" in allowed.json()
 
 
 def test_root_advertises_all_expected_platforms():
@@ -379,17 +346,10 @@ def test_preview_endpoint_forwards_range_and_streams_bytes(monkeypatch):
     captured = {}
     no_rate_limit(monkeypatch)
     monkeypatch.setattr(api, "_preview_source", lambda _url: ("https://cdn.example/video.mp4", {}))
-    class FakeSafeUpstream:
-        def __init__(self, url, headers, proxy=None, timeout=30.0):
-            captured["range"] = headers.get("Range")
-            self._stream = FakeUpstream(b"test")
-            self.status = self._stream.status
-            self.headers = self._stream.headers
-        def read(self, size=262144):
-            return self._stream.read(size)
-        def close(self):
-            self._stream.close()
-    monkeypatch.setattr(api, "_HttpxUpstream", FakeSafeUpstream)
+    def fake_urlopen(request, timeout=30):
+        captured["range"] = request.headers.get("Range")
+        return FakeUpstream(b"test")
+    monkeypatch.setattr(api.urllib.request, "urlopen", fake_urlopen)
 
     response = client.get(
         "/api/preview",
@@ -418,16 +378,7 @@ def test_preview_not_blocked_by_busy_download_slot_or_download_rate_limit(monkey
         headers = {"Content-Type": "video/mp4"}
 
     monkeypatch.setattr(api, "_preview_source", lambda _url: ("https://cdn.example/v.mp4", {}))
-    class FakeSafeUpstream:
-        def __init__(self, url, headers, proxy=None, timeout=30.0):
-            self._stream = FakeUpstream(b"ok")
-            self.status = self._stream.status
-            self.headers = self._stream.headers
-        def read(self, size=262144):
-            return self._stream.read(size)
-        def close(self):
-            self._stream.close()
-    monkeypatch.setattr(api, "_HttpxUpstream", FakeSafeUpstream)
+    monkeypatch.setattr(api.urllib.request, "urlopen", lambda *a, **k: FakeUpstream(b"ok"))
     assert api.download_slots.acquire(blocking=False)  # unduhan sedang jalan
     try:
         for _ in range(25):  # lebih banyak dari RATE_LIMIT_COUNT unduhan
@@ -438,7 +389,7 @@ def test_preview_not_blocked_by_busy_download_slot_or_download_rate_limit(monkey
 
 
 def test_health_reports_ytdlp_version():
-    body = diagnostic_get("/api/diagnostics/health").json()
+    body = client.get("/health").json()
     assert body["ytdlpVersion"] and body["ytdlpVersion"] != ""
 
 
@@ -866,8 +817,8 @@ def test_instagram_public_fallback_uses_anonymous_graphql_session(monkeypatch):
 
 
 def test_health_reports_gallery_and_public_fallback_capabilities():
-    body = diagnostic_get("/api/diagnostics/health").json()
-    assert body["version"] == "1.19.0"
+    body = client.get("/health").json()
+    assert body["version"] == "1.18.0"
     assert body["youtubeClientFallbacks"] in (
         ["tv_samsung", "visionos", "web", "web_embedded"],
         ["tv_samsung", "visionos", "web", "mweb", "web_embedded"],
@@ -1306,20 +1257,6 @@ def test_direct_media_url_validation_rejects_local_and_credentials():
         assert api._safe_preview_url(value) is None
 
 
-def test_preview_upstream_dns_validation_rejects_private_resolution(monkeypatch):
-    def private_dns(*args, **kwargs):
-        return [(2, 1, 6, "", ("10.0.0.8", 443))]
-    monkeypatch.setattr(api.socket, "getaddrinfo", private_dns)
-    assert api._safe_preview_request_url("https://media.example/video.mp4") is None
-
-
-def test_preview_upstream_dns_validation_accepts_public_resolution(monkeypatch):
-    def public_dns(*args, **kwargs):
-        return [(2, 1, 6, "", ("8.8.8.8", 443))]
-    monkeypatch.setattr(api.socket, "getaddrinfo", public_dns)
-    assert api._safe_preview_request_url("https://media.example/video.mp4") == "https://media.example/video.mp4"
-
-
 def test_direct_video_url_not_returned_for_video_only_dash_or_hls_formats():
     info = {"formats": [
         {"url": "https://cdn.example/video-only.mp4", "ext": "mp4", "vcodec": "avc1", "acodec": "none", "height": 1080},
@@ -1595,8 +1532,8 @@ def test_bgutil_provider_status_rejects_version_mismatch(monkeypatch):
 # v1.11 compatibility tests plus v1.12 diagnostics, optional cookies, and telemetry event tests.
 
 def test_health_exposes_v111_youtube_diagnostics_without_sensitive_fields():
-    payload = diagnostic_get("/api/diagnostics/health").json()
-    assert payload["version"] == "1.19.0"
+    payload = client.get("/health").json()
+    assert payload["version"] == "1.18.0"
     assert "youtubePoTokenTelemetryAvailable" in payload
     assert payload["youtubeForceIPv4"] is True
     assert payload["youtubeWpc"]["runtimeEnabled"] is False
@@ -1703,7 +1640,7 @@ def test_pot_telemetry_metrics_only_keep_aggregate_counts():
 
 def test_wpc_is_not_enabled_by_default_even_if_health_is_requested(monkeypatch):
     monkeypatch.delenv("YOUTUBE_WPC_ENABLED", raising=False)
-    payload = diagnostic_get("/api/diagnostics/health").json()["youtubeWpc"]
+    payload = client.get("/health").json()["youtubeWpc"]
     assert payload["requested"] is False
     assert payload["runtimeEnabled"] is False
 
@@ -2090,7 +2027,7 @@ def test_health_reports_effective_provider_and_bgutil_separately(monkeypatch):
         "baseUrl": "http://127.0.0.1:4416", "clientBaseUrl": "http://127.0.0.1:4417",
         "telemetryAvailable": True, "telemetry": {},
     })
-    payload = diagnostic_get("/api/diagnostics/health").json()
+    payload = client.get("/health").json()
     assert payload["youtubePoTokenProvider"] == "bgutil-http"
     assert payload["youtubePoTokenProviderReady"] is True
     assert payload["youtubeBgutilProviderReady"] is True
@@ -2108,7 +2045,7 @@ def test_health_reports_unavailable_when_no_provider_is_ready(monkeypatch):
         "requested": True, "pluginInstalled": False, "runtimeAvailable": False,
         "runtimeEnabled": False, "browserAvailable": False,
     })
-    payload = diagnostic_get("/api/diagnostics/health").json()
+    payload = client.get("/health").json()
     assert payload["youtubePoTokenProvider"] == "unavailable"
     assert payload["youtubePoTokenProviderEnabled"] is False
     assert payload["youtubePoTokenProviderReady"] is False
@@ -2239,7 +2176,7 @@ def test_optional_youtube_extractor_options_are_allowlisted_and_private(monkeypa
     assert configured["visitor_data"] == ["visitor_data_sample_123"]
     monkeypatch.setattr(api, "_youtube_cookie_configured", lambda: True)
     assert "visitor_data" not in api._youtube_safe_extractor_overrides()
-    health_payload = diagnostic_get("/api/diagnostics/health").json()
+    health_payload = client.get("/health").json()
     assert "test-public-api-key-123" not in json.dumps(health_payload)
     assert "visitor_data_sample_123" not in json.dumps(health_payload)
 
@@ -2256,22 +2193,19 @@ def test_youtube_network_probe_uses_fixed_hosts_and_reports_only_status(monkeypa
     calls = []
     api.youtube_network_probe_last_monotonic = 0.0
     no_rate_limit(monkeypatch)
-    monkeypatch.setenv("DIAGNOSTICS_ADMIN_TOKEN", "test-probe-token")
 
     class Response:
-        def __init__(self, status_code): self.status_code = status_code
-        def close(self): pass
-
-    class FakeProbeClient:
-        def __init__(self, **kwargs): self.kwargs = kwargs
+        status = 204
         def __enter__(self): return self
         def __exit__(self, *args): return False
-        def get(self, url, headers=None):
-            calls.append(url)
-            return Response(204)
+        def read(self, size=-1): return b""
 
-    monkeypatch.setattr(api.httpx, "Client", FakeProbeClient)
-    response = client.get("/api/diagnostics/youtube-network", headers={"Authorization": "Bearer test-probe-token"})
+    def fake_urlopen(request, timeout=0):
+        calls.append(request.full_url)
+        return Response()
+
+    monkeypatch.setattr(api.urllib.request, "urlopen", fake_urlopen)
+    response = client.get("/api/diagnostics/youtube-network")
     assert response.status_code == 200
     payload = response.json()
     assert payload["status"] == "reachable"
@@ -2281,32 +2215,23 @@ def test_youtube_network_probe_uses_fixed_hosts_and_reports_only_status(monkeypa
     assert "ip" not in serialized.lower() and "body" not in serialized.lower()
 
 
-def test_youtube_network_probe_429_never_activates_global_cooldown(monkeypatch):
+def test_youtube_network_probe_429_is_classified_and_cooldown_applies(monkeypatch):
     api.youtube_network_probe_last_monotonic = 0.0
     no_rate_limit(monkeypatch)
-    monkeypatch.setenv("DIAGNOSTICS_ADMIN_TOKEN", "test-probe-token")
+    class RateLimited(urllib.error.HTTPError):
+        def __init__(self, url): super().__init__(url, 429, "Too Many Requests", {}, None)
+    def fake_urlopen(request, timeout=0):
+        raise RateLimited(request.full_url)
     calls = []
-
-    class Response:
-        status_code = 429
-        def close(self): pass
-
-    class FakeProbeClient:
-        def __init__(self, **kwargs): pass
-        def __enter__(self): return self
-        def __exit__(self, *args): return False
-        def get(self, url, headers=None):
-            calls.append(url)
-            return Response()
-
-    monkeypatch.setattr(api.httpx, "Client", FakeProbeClient)
-    before = api._youtube_rate_control_snapshot()["cooldownRemainingSeconds"]
-    response = client.get("/api/diagnostics/youtube-network", headers={"Authorization": "Bearer test-probe-token"})
+    def counted_urlopen(request, timeout=0):
+        calls.append(request.full_url)
+        return fake_urlopen(request, timeout=timeout)
+    monkeypatch.setattr(api.urllib.request, "urlopen", counted_urlopen)
+    response = client.get("/api/diagnostics/youtube-network")
     assert response.status_code == 503
     assert response.json()["status"] == "rate_limited"
     assert len(calls) == 1, "stop the probe after the first upstream HTTP 429"
-    after = api._youtube_rate_control_snapshot()["cooldownRemainingSeconds"]
-    assert after == before == 0
+    assert api._youtube_rate_control_snapshot()["cooldownRemainingSeconds"] > 0
 
 
 def test_recent_inspect_allows_one_immediate_save_without_extra_wait(monkeypatch):
@@ -2353,9 +2278,8 @@ def test_youtube_http_impersonation_is_opt_in(monkeypatch):
 
 def test_youtube_network_probe_is_rate_limited_to_one_per_120_seconds(monkeypatch):
     no_rate_limit(monkeypatch)
-    monkeypatch.setenv("DIAGNOSTICS_ADMIN_TOKEN", "test-probe-token")
     api.youtube_network_probe_last_monotonic = __import__("time").monotonic()
-    response = client.get("/api/diagnostics/youtube-network", headers={"Authorization": "Bearer test-probe-token"})
+    response = client.get("/api/diagnostics/youtube-network")
     assert response.status_code == 429
     assert response.json()["status"] == "cooldown"
     assert response.json()["retryAfterSeconds"] > 0
@@ -2469,101 +2393,6 @@ def test_youtube_download_reuses_inspected_info_without_reextracting(monkeypatch
     assert path.exists()
 
 
-def test_youtube_uses_a_separate_slot_from_social_download_capacity(monkeypatch):
-    from starlette.requests import Request
-    scope = {
-        "type": "http", "method": "POST", "path": "/api/inspect", "headers": [],
-        "client": ("127.0.0.1", 1234), "server": ("testserver", 80),
-        "scheme": "http", "query_string": b"",
-    }
-    youtube_request = Request(dict(scope))
-    social_request = Request(dict(scope))
-    monkeypatch.setattr(api, "_rate_limited", lambda _key: False)
-    assert api.youtube_request_slots.acquire(blocking=False)
-    monkeypatch.setattr(api, "YOUTUBE_QUEUE_WAIT_SECONDS", 0.0)
-    try:
-        # A request that cannot wait is rejected without taking a general slot.
-        busy = api._acquire(youtube_request, {"url": "https://youtu.be/abcdefghijk"})
-        assert busy.status_code == 429
-        assert api.download_slots.acquire(blocking=False)
-        api.download_slots.release()
-        # A social request can still use general capacity while YouTube is busy.
-        assert api._acquire(social_request, {"url": "https://vimeo.com/123456"}) is None
-        api._release_download_slot(social_request)
-    finally:
-        api.youtube_request_slots.release()
-
-
-def test_youtube_lock_timeout_fails_fast_instead_of_waiting_indefinitely(monkeypatch):
-    monkeypatch.setattr(api, "YOUTUBE_ATTEMPT_LOCK_TIMEOUT_SECONDS", 0.01)
-    api.YOUTUBE_ATTEMPT_LOCK.acquire()
-    try:
-        with pytest.raises(RuntimeError, match="rate limit.*antrean"):
-            with api._youtube_attempt_guard():
-                pass
-    finally:
-        api.YOUTUBE_ATTEMPT_LOCK.release()
-
-
-def test_youtube_proxy_transport_error_rotates_to_another_tunnel(monkeypatch):
-    monkeypatch.setenv("YOUTUBE_PROXY_POOL", "socks5h://127.0.0.1:40000,socks5h://127.0.0.1:40001")
-    monkeypatch.delenv("YOUTUBE_PROXY", raising=False)
-    monkeypatch.delenv("YOUTUBE_PROXY_POOL_FILE", raising=False)
-    api.YOUTUBE_PROXY_BURNED.clear()
-    api.YOUTUBE_PROXY_USE_COUNT.clear()
-    monkeypatch.setattr(api.time, "sleep", lambda *_: None)
-    seen = []
-    def operation():
-        proxy = api._youtube_proxy()
-        seen.append(proxy)
-        if proxy.endswith(":40000"):
-            raise RuntimeError("SOCKS proxy connection refused")
-        return "ok"
-    assert api._with_youtube_rotation(operation) == "ok"
-    assert len(seen) == 2 and seen[0] != seen[1]
-    assert api._youtube_proxy_health()["healthy"] == 1
-    api.YOUTUBE_PROXY_BURNED.clear()
-
-
-def test_youtube_iphone_format_selector_prefers_avc1_aac_mp4():
-    selector = api._youtube_iphone_format_selector("720")
-    assert "vcodec^=avc1" in selector
-    assert "acodec^=mp4a" in selector
-    assert "ext=mp4" in selector and "ext=m4a" in selector
-    assert "height<=720" in selector
-    assert selector.endswith("bestvideo[height<=720]+bestaudio/best[height<=720]")
-
-
-def test_temp_storage_quota_rejects_file_storage(monkeypatch, tmp_path):
-    monkeypatch.setattr(api, "TEMP_ROOT", tmp_path)
-    monkeypatch.setattr(api, "MAX_TEMP_STORAGE_BYTES", 4)
-    job = tmp_path / "job-test"
-    job.mkdir()
-    media = job / "media.mp4"
-    media.write_bytes(b"12345")
-    with pytest.raises(RuntimeError, match="Penyimpanan sementara"):
-        api._store_file(media, "media.mp4")
-
-
-def test_client_ip_ignores_forwarded_headers_unless_proxy_is_trusted(monkeypatch):
-    from starlette.requests import Request
-    scope = {
-        "type": "http", "method": "GET", "path": "/", "headers": [
-            (b"x-forwarded-for", b"203.0.113.10, 198.51.100.12"),
-            (b"cf-connecting-ip", b"192.0.2.55"),
-        ], "client": ("192.0.2.1", 12345), "server": ("testserver", 80),
-        "scheme": "http", "query_string": b"",
-    }
-    request = Request(scope)
-    monkeypatch.setattr(api, "TRUSTED_PROXY_COUNT", 0)
-    monkeypatch.setattr(api, "TRUST_CF_CONNECTING_IP", False)
-    assert api._client_key(request) == "192.0.2.1"
-    monkeypatch.setattr(api, "TRUSTED_PROXY_COUNT", 1)
-    assert api._client_key(request) == "198.51.100.12"
-    monkeypatch.setattr(api, "TRUST_CF_CONNECTING_IP", True)
-    assert api._client_key(request) == "192.0.2.55"
-
-
 def test_progress_endpoint_reports_stage_and_idle():
     url = "https://www.youtube.com/watch?v=abcdefghijk"
     api.DOWNLOAD_PROGRESS.clear()
@@ -2581,63 +2410,3 @@ def test_expired_file_returns_html_for_browsers_and_json_for_api():
     assert html.status_code == 404 and "Berkas tidak tersedia" in html.text
     data = client.get("/api/file/nope", headers={"accept": "application/json"})
     assert data.status_code == 404 and data.json()["success"] is False
-
-
-def test_non_youtube_preview_uses_validated_upstream_wrapper(monkeypatch):
-    calls = []
-    monkeypatch.setattr(api, "_preview_rate_limited", lambda _key: False)
-    monkeypatch.setattr(api, "_preview_source", lambda _url: ("https://cdn.example/video.mp4", {}))
-
-    class FakeUpstream:
-        def __init__(self, url, headers, proxy=None, timeout=30.0):
-            calls.append((url, proxy))
-            self.status = 200
-            self.headers = {"Content-Type": "video/mp4", "Accept-Ranges": "bytes"}
-        def read(self, _size=262144):
-            return b""
-        def close(self):
-            pass
-
-    monkeypatch.setattr(api, "_HttpxUpstream", FakeUpstream)
-    response = client.get("/api/preview", params={"url": "https://vimeo.com/123456"})
-    assert response.status_code == 200
-    assert calls == [("https://cdn.example/video.mp4", None)]
-
-
-def test_youtube_download_can_wait_in_bounded_queue_and_publish_queued_progress(monkeypatch):
-    import threading
-    from starlette.requests import Request
-
-    scope = {
-        "type": "http", "method": "POST", "path": "/api/download", "headers": [],
-        "client": ("127.0.0.1", 1234), "server": ("testserver", 80),
-        "scheme": "http", "query_string": b"",
-    }
-    request = Request(dict(scope))
-    url = "https://youtu.be/queue-test01"
-    monkeypatch.setattr(api, "_rate_limited", lambda _key: False)
-    monkeypatch.setattr(api, "YOUTUBE_QUEUE_WAIT_SECONDS", 1.0)
-    api.DOWNLOAD_PROGRESS.pop(api._progress_key(url, "video"), None)
-    assert api.youtube_request_slots.acquire(blocking=False)
-    observed = []
-
-    def release_active_request():
-        deadline = __import__("time").monotonic() + 0.5
-        while __import__("time").monotonic() < deadline:
-            with api.state_lock:
-                current = dict(api.DOWNLOAD_PROGRESS.get(api._progress_key(url, "video")) or {})
-            if current.get("stage") == "queued":
-                observed.append(current.get("label"))
-                break
-            __import__("time").sleep(0.005)
-        api.youtube_request_slots.release()
-
-    worker = threading.Thread(target=release_active_request)
-    worker.start()
-    try:
-        assert api._acquire(request, {"url": url, "mode": "video"}) is None
-        assert request.state.petik_slot == "youtube"
-        assert observed == ["Menunggu antrean server"]
-    finally:
-        api._release_download_slot(request)
-        worker.join(timeout=1.0)
