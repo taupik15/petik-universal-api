@@ -22,6 +22,9 @@ BGUTIL_READY=0
 # YouTube traffic for minutes. Any failure falls back to the direct Render IP.
 WARP_BASE_PORT="${WARP_SOCKS_PORT:-40000}"
 WARP_POOL_SIZE="${WARP_POOL_SIZE:-2}"
+case "$WARP_POOL_SIZE" in ''|*[!0-9]*) WARP_POOL_SIZE=2 ;; esac
+[ "$WARP_POOL_SIZE" -lt 1 ] && WARP_POOL_SIZE=1
+[ "$WARP_POOL_SIZE" -gt 4 ] && WARP_POOL_SIZE=4
 WARP_ROOT=/tmp/warp
 WARP_POOL_FILE="$WARP_ROOT/pool.txt"
 
@@ -31,8 +34,13 @@ warp_start_tunnel() {
   port=$((WARP_BASE_PORT + slot))
   dir="$WARP_ROOT/$slot"
   mkdir -p "$dir" && cd "$dir" || return 1
-  if [ "$slot" = "0" ] && [ -n "${WGCF_ACCOUNT_TOML_B64:-}" ]; then
-    printf '%s' "$WGCF_ACCOUNT_TOML_B64" | base64 -d > wgcf-account.toml 2>/dev/null || rm -f wgcf-account.toml
+  account_b64=""
+  case "$slot" in
+    0) account_b64="${WGCF_ACCOUNT_0_TOML_B64:-${WGCF_ACCOUNT_TOML_B64:-}}" ;;
+    1) account_b64="${WGCF_ACCOUNT_1_TOML_B64:-}" ;;
+  esac
+  if [ -n "$account_b64" ]; then
+    printf '%s' "$account_b64" | base64 -d > wgcf-account.toml 2>/dev/null || rm -f wgcf-account.toml
   fi
   n=0
   while [ "$n" -lt 4 ] && [ ! -s wgcf-account.toml ]; do
@@ -48,6 +56,7 @@ warp_start_tunnel() {
   } > wireproxy.conf
   # Cap Go heap: Render Free has only 512 MB shared with Python, deno and ffmpeg.
   GOMEMLIMIT="${WARP_GOMEMLIMIT:-24MiB}" GOGC=50 wireproxy -c wireproxy.conf >"/tmp/petik-wireproxy-$slot.log" 2>&1 &
+  echo "$!" > "$dir/wireproxy.pid"
   i=0
   while [ "$i" -lt 15 ]; do
     trace="$(curl -fsS --max-time 6 --socks5-hostname "127.0.0.1:${port}" https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null || true)"
@@ -60,6 +69,40 @@ warp_start_tunnel() {
     sleep 1
   done
   return 1
+}
+
+# Monitor established WARP SOCKS endpoints. A failed tunnel is temporarily
+# removed from the pool, its wireproxy process is restarted, and it rejoins
+# only after Cloudflare confirms warp=on again.
+warp_watchdog() {
+  sleep "${WARP_WATCHDOG_INITIAL_DELAY:-60}"
+  while :; do
+    slot=0
+    while [ "$slot" -lt "$WARP_POOL_SIZE" ]; do
+      port=$((WARP_BASE_PORT + slot))
+      dir="$WARP_ROOT/$slot"
+      if [ -s "$dir/wgcf-profile.conf" ]; then
+        trace="$(curl -fsS --max-time 6 --socks5-hostname "127.0.0.1:${port}" https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null || true)"
+        if ! printf '%s' "$trace" | grep -Eq '^warp=(on|plus)'; then
+          echo "[Petik] WARP tunnel $slot failed liveness check; removing and restarting it"
+          if [ -s "$dir/wireproxy.pid" ]; then
+            old_pid="$(cat "$dir/wireproxy.pid" 2>/dev/null || true)"
+            case "$old_pid" in ''|*[!0-9]*) ;; *) kill "$old_pid" 2>/dev/null || true ;; esac
+          fi
+          tmp_pool="$WARP_POOL_FILE.tmp.$$"
+          if [ -f "$WARP_POOL_FILE" ]; then
+            grep -v ":${port}$" "$WARP_POOL_FILE" > "$tmp_pool" || true
+          else
+            : > "$tmp_pool"
+          fi
+          mv "$tmp_pool" "$WARP_POOL_FILE"
+          ( warp_start_tunnel "$slot" ) || echo "[Petik] WARNING: WARP tunnel $slot recovery failed; it remains out of the pool"
+        fi
+      fi
+      slot=$((slot + 1))
+    done
+    sleep "${WARP_WATCHDOG_INTERVAL:-45}"
+  done
 }
 
 if [ "${YOUTUBE_WARP_ENABLED:-0}" = "1" ] && [ -z "${YOUTUBE_PROXY:-}" ] \
@@ -83,6 +126,7 @@ if [ "${YOUTUBE_WARP_ENABLED:-0}" = "1" ] && [ -z "${YOUTUBE_PROXY:-}" ] \
       s=$((s + 1))
     done
   ) &
+  ( warp_watchdog ) &
   cd "$APP_DIR" || true
 fi
 
