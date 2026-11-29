@@ -72,6 +72,7 @@ warp_start_tunnel() {
   } > wireproxy.conf
   # Cap Go heap: Render Free has only 512 MB shared with Python, deno and ffmpeg.
   GOMEMLIMIT="${WARP_GOMEMLIMIT:-24MiB}" GOGC=50 wireproxy -c wireproxy.conf >"/tmp/petik-wireproxy-$slot.log" 2>&1 &
+  echo $! > wireproxy.pid
   i=0
   while [ "$i" -lt 15 ]; do
     trace="$(curl -fsS --max-time 6 --socks5-hostname "127.0.0.1:${port}" https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null || true)"
@@ -108,6 +109,11 @@ if [ "${YOUTUBE_WARP_ENABLED:-0}" = "1" ] && [ -z "${YOUTUBE_PROXY:-}" ] \
     done
   ) &
   cd "$APP_DIR" || true
+  # v1.20: rotasi identitas WARP otomatis (gratis). Matikan dengan WARP_ROTATE_ENABLED=0.
+  if [ "${YOUTUBE_WARP_ACTIVE:-0}" = "1" ] && [ "${WARP_ROTATE_ENABLED:-1}" != "0" ] && [ -f "$APP_DIR/warp_rotate.sh" ]; then
+    echo "[Petik] Starting WARP identity rotator (interval ${WARP_ROTATE_INTERVAL_SECONDS:-600}s)"
+    WARP_STATE_DIR="$WARP_ROOT" sh "$APP_DIR/warp_rotate.sh" >/tmp/petik-warp-rotate.log 2>&1 &
+  fi
 fi
 
 if [ "$BGUTIL_ENABLED" = "1" ] && command -v deno >/dev/null 2>&1 && [ -f "$BGUTIL_DIR/src/main.ts" ] && [ -d "$BGUTIL_DIR/node_modules" ]; then

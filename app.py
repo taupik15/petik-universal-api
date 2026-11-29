@@ -38,7 +38,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from yt_dlp import YoutubeDL
 
-APP_VERSION = "1.19.0"
+APP_VERSION = "1.20.0"
 MAX_GALLERY_ITEMS = max(1, min(30, int(os.getenv("MAX_GALLERY_ITEMS", "20"))))
 MAX_GALLERY_SOURCE_ITEMS = MAX_GALLERY_ITEMS * 2  # Mixed carousels can contain video entries between photos.
 MAX_GALLERY_FILE_BYTES = int(os.getenv("MAX_GALLERY_FILE_MB", "20")) * 1024 * 1024
@@ -320,11 +320,46 @@ def _youtube_proxy() -> str | None:
     return (healthy or pool)[0]
 
 
+WARP_STATE_DIR = Path(os.getenv("WARP_STATE_DIR", "/tmp/warp") or "/tmp/warp")
+
+
+def _warp_signal(name: str) -> None:
+    """Touch a small marker file read by warp_rotate.sh (v1.20). Never raises."""
+    if os.getenv("YOUTUBE_WARP_ACTIVE") != "1":
+        return
+    try:
+        WARP_STATE_DIR.mkdir(parents=True, exist_ok=True)
+        (WARP_STATE_DIR / name).touch()
+    except OSError:
+        pass
+
+
+def _warp_rotation_status() -> dict:
+    enabled = os.getenv("YOUTUBE_WARP_ACTIVE") == "1" and os.getenv("WARP_ROTATE_ENABLED", "1") != "0"
+    status: dict = {"enabled": False}
+    if not enabled:
+        return status
+    status = {"enabled": True, "rotations": 0, "failures": 0}
+    try:
+        data = json.loads((WARP_STATE_DIR / "rotate-status.json").read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            for key in ("intervalSeconds", "minGapSeconds", "graceSeconds", "rotations", "failures",
+                        "lastRotationEpoch", "lastFailureEpoch"):
+                if isinstance(data.get(key), int):
+                    status[key] = data[key]
+    except (OSError, ValueError):
+        pass
+    return status
+
+
 def _burn_youtube_proxy(proxy: str | None) -> None:
     if not proxy:
         return
     with YOUTUBE_PROXY_LOCK:
         YOUTUBE_PROXY_BURNED[proxy] = time.monotonic() + YOUTUBE_PROXY_BURN_SECONDS
+    match = re.fullmatch(r"socks5h?://127\.0\.0\.1:(\d{2,5})", proxy)
+    if match:
+        _warp_signal(f"rotate-{match.group(1)}")
 
 
 def _youtube_proxy_health() -> dict:
@@ -356,6 +391,7 @@ def _with_youtube_rotation(operation, prefer_proxy: str | None = None):
     tunnel (different Cloudflare identity), so switching videos no longer waits
     for a long global cooldown while another tunnel is still healthy.
     """
+    _warp_signal("active")
     pool = _youtube_proxy_pool()
     if not pool:
         return operation()
@@ -674,7 +710,7 @@ def _bgutil_provider_status() -> dict:
         try:
             request = urllib.request.Request(
                 f"{base_url}/ping",
-                headers={"User-Agent": "Petik-Health/1.19.0"},
+                headers={"User-Agent": "Petik-Health/1.20.0"},
             )
             with urllib.request.urlopen(request, timeout=1.2) as response:
                 payload = json.loads(response.read(4096).decode("utf-8", errors="replace"))
@@ -687,7 +723,7 @@ def _bgutil_provider_status() -> dict:
         try:
             request = urllib.request.Request(
                 f"{telemetry_url}/stats",
-                headers={"User-Agent": "Petik-Health/1.19.0"},
+                headers={"User-Agent": "Petik-Health/1.20.0"},
             )
             with urllib.request.urlopen(request, timeout=0.8) as response:
                 candidate = json.loads(response.read(4096).decode("utf-8", errors="replace"))
@@ -3522,6 +3558,7 @@ def health():
         },
         "youtubeCookiesConfigured": _youtube_cookie_configured(),
         "youtubeProxy": {"configured": bool(_youtube_proxy_pool()), "kind": _youtube_proxy_kind(), **_youtube_proxy_health()},
+        "youtubeWarpRotation": _warp_rotation_status(),
         "memory": _memory_snapshot(),
         "youtubeRateControl": _youtube_rate_control_snapshot(),
         "youtubeRequestPolicy": {
@@ -3681,7 +3718,7 @@ def youtube_network_diagnostics(request: Request):
         try:
             req = urllib.request.Request(
                 target,
-                headers={"User-Agent": "Mozilla/5.0 Petik-Network-Diagnostic/1.19.0", "Accept": "*/*"},
+                headers={"User-Agent": "Mozilla/5.0 Petik-Network-Diagnostic/1.20.0", "Accept": "*/*"},
                 method="GET",
             )
             with urllib.request.urlopen(req, timeout=8) as response:

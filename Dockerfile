@@ -49,7 +49,8 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY app.py ./app.py
 COPY pot_telemetry.py ./pot_telemetry.py
 COPY start.sh ./start.sh
-RUN chmod 755 ./start.sh
+COPY warp_rotate.sh ./warp_rotate.sh
+RUN chmod 755 ./start.sh ./warp_rotate.sh
 
 EXPOSE 10000
 # Start the BgUtils service on container loopback only, then start the API.

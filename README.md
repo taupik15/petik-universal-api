@@ -12,7 +12,7 @@ Petik adalah backend publik berbasis FastAPI, yt-dlp, gallery-dl, Deno/EJS, BgUt
 - **Status HTTP dipertahankan:** error upstream YouTube 429 dari `/api/inspect` dan `/api/download` dikembalikan sebagai HTTP 429 dengan header `Retry-After` berisi sisa cooldown atau nilai default cooldown. Header ini juga diekspos lewat CORS agar website GitHub Pages dapat membacanya.
 - **Health dapat diaudit:** `/health` menambahkan `youtubeRequestPolicy` untuk menunjukkan jumlah retry dan konkurensi YouTube.
 - **Website patch v1.15:** menampilkan pesan rate limit yang lebih jelas dan menghitung waktu tunggu dari header `Retry-After` jika tersedia. Tombol Simpan tidak diaktifkan ketika tidak ada format media.
-- **Tidak ada pengelakan pembatasan:** tidak mengaktifkan proxy pihak ketiga, rotasi IP, atau impersonasi otomatis. `curl_cffi`, WPC, cookies, dan opsi Innertube eksperimental tetap mengikuti konfigurasi opt-in yang sudah ada.
+- **Tidak ada pengelakan pembatasan:** tidak memakai proxy pihak ketiga atau impersonasi otomatis; satu-satunya rotasi IP adalah penggantian identitas Cloudflare WARP gratis milik server sendiri (v1.20, `warp_rotate.sh`). `curl_cffi`, WPC, cookies, dan opsi Innertube eksperimental tetap mengikuti konfigurasi opt-in yang sudah ada.
 
 ## Temuan dan batas diagnosis
 
@@ -151,7 +151,7 @@ Pengunduh CDN menulis potongan data langsung ke file sementara agar tidak menamp
 
 ## Variabel lingkungan
 
-`PETIK_ROLE` (`youtube`/`social`/`all`), `PUBLIC_BASE_URL` (jangan diisi bila memakai dua service), `ALLOWED_ORIGINS`, `MAX_FILE_MB`, `MAX_DURATION_SECONDS`, `FILE_TTL_SECONDS`, `MAX_CONCURRENT_DOWNLOADS`, `RATE_LIMIT_COUNT`, `RATE_LIMIT_WINDOW_SECONDS`, `TEMP_DIR`, `BGUTIL_POT_PROVIDER_ENABLED`, `BGUTIL_POT_PROVIDER_URL`, `BGUTIL_PROVIDER_PORT`, `BGUTIL_PROVIDER_START_TIMEOUT`, `BGUTIL_TELEMETRY_PORT`, `BGUTIL_TELEMETRY_URL`, `YOUTUBE_FORCE_IPV4`, `YOUTUBE_WPC_ENABLED` (harus bernilai `1` bersama plugin versi 1.1.2, Chromium, dan `YOUTUBE_POT_PROVIDER_MODE=wpc` untuk mengaktifkan WPC), `YOUTUBE_COOKIES_B64` (opsional; file cookies YouTube format Netscape yang di-Base64), `MAX_GALLERY_ITEMS`, `MAX_GALLERY_FILE_MB`, `MAX_GALLERY_VIDEO_MB`, dan `MAX_GALLERY_TOTAL_MB`.
+`PETIK_ROLE` (`youtube`/`social`/`all`), `PUBLIC_BASE_URL` (jangan diisi bila memakai dua service), `ALLOWED_ORIGINS`, `MAX_FILE_MB`, `MAX_DURATION_SECONDS`, `FILE_TTL_SECONDS`, `MAX_CONCURRENT_DOWNLOADS`, `RATE_LIMIT_COUNT`, `RATE_LIMIT_WINDOW_SECONDS`, `TEMP_DIR`, `BGUTIL_POT_PROVIDER_ENABLED`, `BGUTIL_POT_PROVIDER_URL`, `BGUTIL_PROVIDER_PORT`, `BGUTIL_PROVIDER_START_TIMEOUT`, `BGUTIL_TELEMETRY_PORT`, `BGUTIL_TELEMETRY_URL`, `YOUTUBE_FORCE_IPV4`, `YOUTUBE_WPC_ENABLED` (harus bernilai `1` bersama plugin versi 1.1.2, Chromium, dan `YOUTUBE_POT_PROVIDER_MODE=wpc` untuk mengaktifkan WPC), `WARP_ROTATE_ENABLED`, `WARP_ROTATE_INTERVAL_SECONDS`, `WARP_ROTATE_MIN_GAP_SECONDS`, `WARP_ROTATE_GRACE_SECONDS`, `YOUTUBE_COOKIES_B64` (opsional; file cookies YouTube format Netscape yang di-Base64), `MAX_GALLERY_ITEMS`, `MAX_GALLERY_FILE_MB`, `MAX_GALLERY_VIDEO_MB`, dan `MAX_GALLERY_TOTAL_MB`.
 
 ## Tes dan batas verifikasi
 
