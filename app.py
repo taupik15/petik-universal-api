@@ -12,6 +12,8 @@ import math
 import html as html_lib
 import shutil
 import secrets
+import signal
+import calendar
 import subprocess
 import tempfile
 import threading
@@ -38,7 +40,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from yt_dlp import YoutubeDL
 
-APP_VERSION = "1.20.0"
+APP_VERSION = "1.21.0"
 MAX_GALLERY_ITEMS = max(1, min(30, int(os.getenv("MAX_GALLERY_ITEMS", "20"))))
 MAX_GALLERY_SOURCE_ITEMS = MAX_GALLERY_ITEMS * 2  # Mixed carousels can contain video entries between photos.
 MAX_GALLERY_FILE_BYTES = int(os.getenv("MAX_GALLERY_FILE_MB", "20")) * 1024 * 1024
@@ -710,7 +712,7 @@ def _bgutil_provider_status() -> dict:
         try:
             request = urllib.request.Request(
                 f"{base_url}/ping",
-                headers={"User-Agent": "Petik-Health/1.20.0"},
+                headers={"User-Agent": "Petik-Health/1.21.0"},
             )
             with urllib.request.urlopen(request, timeout=1.2) as response:
                 payload = json.loads(response.read(4096).decode("utf-8", errors="replace"))
@@ -723,7 +725,7 @@ def _bgutil_provider_status() -> dict:
         try:
             request = urllib.request.Request(
                 f"{telemetry_url}/stats",
-                headers={"User-Agent": "Petik-Health/1.20.0"},
+                headers={"User-Agent": "Petik-Health/1.21.0"},
             )
             with urllib.request.urlopen(request, timeout=0.8) as response:
                 candidate = json.loads(response.read(4096).decode("utf-8", errors="replace"))
@@ -3515,6 +3517,89 @@ def _gallery_version() -> str:
         return "unknown"
 
 
+# --- v1.21: restart server YouTube dari web Petik --------------------------------
+BOOT_ID = secrets.token_hex(4)
+APP_STARTED_MONOTONIC = time.monotonic()
+RESTART_MIN_UPTIME_SECONDS = _bounded_env_int("YOUTUBE_RESTART_MIN_UPTIME_SECONDS", 300, 60, 3600)
+RESTART_FAILURE_WINDOW_SECONDS = _bounded_env_int("YOUTUBE_RESTART_FAILURE_WINDOW_SECONDS", 1200, 60, 7200)
+RESTART_DELAY_SECONDS = 1.5
+_restart_lock = threading.Lock()
+_restart_scheduled = False
+
+
+def _terminate_process() -> None:
+    """Hentikan proses; Render menjalankan ulang instans (dan start.sh membuat identitas WARP baru)."""
+    try:
+        os.kill(os.getpid(), signal.SIGTERM)
+    except OSError:
+        pass
+    time.sleep(8)
+    os._exit(0)
+
+
+def _youtube_recent_block_state() -> bool:
+    """True bila percobaan YouTube terakhir gagal karena bot-check/429 dalam jendela waktu terakhir."""
+    snap = _youtube_diagnostics_snapshot()
+    if snap.get("lastOutcome") not in {"failed", "cooldown-blocked"}:
+        return False
+    if snap.get("lastErrorCode") not in {"bot_check", "http_429"}:
+        return False
+    try:
+        updated = calendar.timegm(time.strptime(str(snap.get("updatedAt") or ""), "%Y-%m-%dT%H:%M:%SZ"))
+    except ValueError:
+        return False
+    return time.time() - updated <= RESTART_FAILURE_WINDOW_SECONDS
+
+
+def _restart_error(status_code: int, code: str, message: str, retry_after: int | None = None) -> JSONResponse:
+    headers = {"Retry-After": str(retry_after)} if retry_after else None
+    body = {"success": False, "status": "error", "error": {"code": code, "context": {"message": message}}}
+    if retry_after:
+        body["retryAfter"] = retry_after
+    return JSONResponse(body, status_code=status_code, headers=headers)
+
+
+@app.post("/api/youtube/restart")
+def restart_youtube_service(request: Request):
+    """Restart instans ini. Aman dari penyalahgunaan publik:
+    - hanya dari origin yang diizinkan (CORS) bila header Origin ada;
+    - tanpa token: hanya bila YouTube memang baru gagal (bot-check/429) dan proses sudah hidup
+      minimal RESTART_MIN_UPTIME_SECONDS;
+    - dengan token (YOUTUBE_RESTART_TOKEN) boleh kapan saja, tetap dengan uptime minimal 60 dtk;
+    - ditolak bila ada unduhan/pemeriksaan yang sedang berjalan.
+    """
+    global _restart_scheduled
+    if SERVICE_ROLE == "social":
+        return _restart_error(400, "restart.wrong_role", "Server ini khusus sosmed. Restart hanya tersedia di server YouTube.")
+    origin = request.headers.get("origin", "").strip()
+    if origin and origin not in allowed_origins:
+        return _restart_error(403, "restart.origin_denied", "Asal permintaan tidak diizinkan.")
+    if _rate_limited(_client_key(request)):
+        return _restart_error(429, "restart.rate_limited", "Terlalu banyak permintaan. Coba lagi nanti.", 60)
+    expected = (os.getenv("YOUTUBE_RESTART_TOKEN") or "").strip()
+    supplied = (request.headers.get("x-petik-restart-token") or "").strip()
+    token_ok = bool(expected) and bool(supplied) and secrets.compare_digest(expected, supplied)
+    if supplied and expected and not token_ok:
+        return _restart_error(403, "restart.bad_token", "Kode restart salah.")
+    uptime = time.monotonic() - APP_STARTED_MONOTONIC
+    min_uptime = 60 if token_ok else RESTART_MIN_UPTIME_SECONDS
+    if uptime < min_uptime:
+        wait = int(min_uptime - uptime) + 1
+        return _restart_error(409, "restart.too_soon", f"Server baru saja menyala. Tunggu sekitar {wait} detik sebelum restart lagi.", wait)
+    if not token_ok and not _youtube_recent_block_state():
+        return _restart_error(409, "restart.not_needed", "Restart tidak diperlukan: tidak ada kegagalan bot-check/429 YouTube yang baru.")
+    busy = getattr(download_slots, "_value", MAX_CONCURRENT) < MAX_CONCURRENT
+    if busy:
+        return _restart_error(409, "restart.busy", "Server sedang memproses unduhan. Coba lagi sebentar lagi.", 15)
+    with _restart_lock:
+        if _restart_scheduled:
+            return JSONResponse({"success": True, "status": "restarting", "bootId": BOOT_ID, "estimatedSeconds": 60})
+        _restart_scheduled = True
+    threading.Timer(RESTART_DELAY_SECONDS, _terminate_process).start()
+    return JSONResponse({"success": True, "status": "restarting", "bootId": BOOT_ID, "estimatedSeconds": 60},
+                        headers={"Cache-Control": "no-store"})
+
+
 @app.get("/health")
 def health():
     pot_provider = _bgutil_provider_status()
@@ -3527,6 +3612,9 @@ def health():
     wpc_ready = bool(wpc_status["runtimeEnabled"] and provider_mode == "wpc")
     effective_provider = "wpc" if wpc_ready else "bgutil-http" if pot_provider["ready"] or pot_provider["enabled"] else "unavailable"
     return {
+        "bootId": BOOT_ID,
+        "uptimeSeconds": int(time.monotonic() - APP_STARTED_MONOTONIC),
+        "restartTokenConfigured": bool((os.getenv("YOUTUBE_RESTART_TOKEN") or "").strip()),
         "success": True,
         "status": "healthy",
         "version": APP_VERSION,
@@ -3718,7 +3806,7 @@ def youtube_network_diagnostics(request: Request):
         try:
             req = urllib.request.Request(
                 target,
-                headers={"User-Agent": "Mozilla/5.0 Petik-Network-Diagnostic/1.20.0", "Accept": "*/*"},
+                headers={"User-Agent": "Mozilla/5.0 Petik-Network-Diagnostic/1.21.0", "Accept": "*/*"},
                 method="GET",
             )
             with urllib.request.urlopen(req, timeout=8) as response:
