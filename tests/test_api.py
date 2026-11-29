@@ -48,7 +48,7 @@ def test_health_endpoint_and_version():
     response = client.get("/health")
     assert response.status_code == 200
     assert response.json()["status"] == "healthy"
-    assert response.json()["version"] == "1.18.0"
+    assert response.json()["version"] == "1.19.0"
     assert "javascriptRuntime" in response.json()
     assert response.json()["youtubePoTokenProvider"] == "bgutil-http"
     assert isinstance(response.json()["youtubePoTokenProviderReady"], bool)
@@ -818,7 +818,7 @@ def test_instagram_public_fallback_uses_anonymous_graphql_session(monkeypatch):
 
 def test_health_reports_gallery_and_public_fallback_capabilities():
     body = client.get("/health").json()
-    assert body["version"] == "1.18.0"
+    assert body["version"] == "1.19.0"
     assert body["youtubeClientFallbacks"] in (
         ["tv_samsung", "visionos", "web", "web_embedded"],
         ["tv_samsung", "visionos", "web", "mweb", "web_embedded"],
@@ -1533,7 +1533,7 @@ def test_bgutil_provider_status_rejects_version_mismatch(monkeypatch):
 
 def test_health_exposes_v111_youtube_diagnostics_without_sensitive_fields():
     payload = client.get("/health").json()
-    assert payload["version"] == "1.18.0"
+    assert payload["version"] == "1.19.0"
     assert "youtubePoTokenTelemetryAvailable" in payload
     assert payload["youtubeForceIPv4"] is True
     assert payload["youtubeWpc"]["runtimeEnabled"] is False
@@ -2410,3 +2410,54 @@ def test_expired_file_returns_html_for_browsers_and_json_for_api():
     assert html.status_code == 404 and "Berkas tidak tersedia" in html.text
     data = client.get("/api/file/nope", headers={"accept": "application/json"})
     assert data.status_code == 404 and data.json()["success"] is False
+
+
+
+# --- v1.19: pemisahan server (peran) -------------------------------------
+
+def test_role_social_rejects_youtube_and_accepts_others(monkeypatch):
+    monkeypatch.setattr(api, "SERVICE_ROLE", "social")
+    with pytest.raises(ValueError):
+        api._normalise_and_validate("https://youtu.be/dQw4w9WgXcQ")
+    assert api._normalise_and_validate("https://www.instagram.com/p/ABC123/")[1] == "instagram"
+
+
+def test_role_youtube_rejects_other_platforms(monkeypatch):
+    monkeypatch.setattr(api, "SERVICE_ROLE", "youtube")
+    with pytest.raises(ValueError):
+        api._normalise_and_validate("https://www.tiktok.com/@a/video/1")
+    assert api._normalise_and_validate("https://youtu.be/dQw4w9WgXcQ")[1] == "youtube"
+
+
+def test_role_all_keeps_old_behaviour(monkeypatch):
+    monkeypatch.setattr(api, "SERVICE_ROLE", "all")
+    assert api._normalise_and_validate("https://youtu.be/dQw4w9WgXcQ")[1] == "youtube"
+    assert api._normalise_and_validate("https://www.tiktok.com/@a/video/1")[1] == "tiktok"
+
+
+def test_inspect_returns_400_on_wrong_server_role(monkeypatch):
+    no_rate_limit(monkeypatch)
+    monkeypatch.setattr(api, "SERVICE_ROLE", "social")
+    response = client.post("/api/inspect", json={"url": "https://youtu.be/dQw4w9WgXcQ"})
+    assert response.status_code == 400
+    assert "YouTube" in response.json()["error"]["context"]["message"]
+
+
+def test_service_role_from_env(monkeypatch):
+    monkeypatch.delenv("PETIK_ROLE", raising=False)
+    monkeypatch.delenv("RENDER_SERVICE_NAME", raising=False)
+    assert api._service_role() == "all"
+    monkeypatch.setenv("RENDER_SERVICE_NAME", "petik-yt-api")
+    assert api._service_role() == "youtube"
+    monkeypatch.setenv("PETIK_ROLE", "sosmed")
+    assert api._service_role() == "social"
+    monkeypatch.setenv("PETIK_ROLE", "bogus")
+    assert api._service_role() == "youtube"
+
+
+def test_health_and_root_report_role():
+    health = client.get("/health").json()
+    assert health["role"] in {"all", "youtube", "social"}
+    assert isinstance(health["services"], list) and health["services"]
+    root = client.get("/").json()["cobalt"]
+    assert root["role"] == health["role"]
