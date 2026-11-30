@@ -41,7 +41,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from yt_dlp import YoutubeDL
 
-APP_VERSION = "1.30.0"
+APP_VERSION = "1.28.0"
 MAX_GALLERY_ITEMS = max(1, min(30, int(os.getenv("MAX_GALLERY_ITEMS", "20"))))
 MAX_GALLERY_SOURCE_ITEMS = MAX_GALLERY_ITEMS * 2  # Mixed carousels can contain video entries between photos.
 MAX_GALLERY_FILE_BYTES = int(os.getenv("MAX_GALLERY_FILE_MB", "20")) * 1024 * 1024
@@ -56,7 +56,10 @@ THREADS_MAX_PAGE_BYTES = 3 * 1024 * 1024
 THREADS_CRAWLER_UA = "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)"
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif", ".heic"}
 AUDIO_EXTENSIONS = {".mp3", ".m4a", ".aac", ".wav", ".flac", ".ogg", ".opus", ".weba", ".wma"}
+MAX_FILE_BYTES = int(os.getenv("MAX_FILE_MB", "140")) * 1024 * 1024
 FILE_TTL_SECONDS = int(os.getenv("FILE_TTL_SECONDS", "1800"))
+MAX_DURATION_SECONDS = int(os.getenv("MAX_DURATION_SECONDS", "3600"))
+MAX_CONCURRENT = max(1, int(os.getenv("MAX_CONCURRENT_DOWNLOADS", "2")))
 RATE_LIMIT_COUNT = max(1, int(os.getenv("RATE_LIMIT_COUNT", "40")))
 RATE_LIMIT_WINDOW = max(60, int(os.getenv("RATE_LIMIT_WINDOW_SECONDS", "300")))
 PREVIEW_MAX_CONCURRENT = max(2, int(os.getenv("PREVIEW_MAX_CONCURRENT", "6")))
@@ -96,47 +99,6 @@ elif SERVICE_ROLE == "social":
 else:
     SERVICES = list(ALL_SERVICES)
 
-
-def _role_limits(role: str, environ: dict[str, str] | None = None) -> dict[str, int]:
-    """Return isolated limits. Role-specific settings always win over legacy shared vars."""
-    env = os.environ if environ is None else environ
-    if role == "youtube":
-        return {
-            "max_file_mb": _read_env_int(env, "YOUTUBE_MAX_FILE_MB", 512, 1, 8192),
-            "max_duration_seconds": _read_env_int(env, "YOUTUBE_MAX_DURATION_SECONDS", 7200, 60, 43200),
-            "max_concurrent_downloads": _read_env_int(env, "YOUTUBE_MAX_CONCURRENT_DOWNLOADS", 2, 1, 4),
-            "transcode_timeout_seconds": _read_env_int(env, "YOUTUBE_TRANSCODE_TIMEOUT_SECONDS", 900, 60, 3600),
-        }
-    if role == "social":
-        return {
-            "max_file_mb": _read_env_int(env, "SOCIAL_MAX_FILE_MB", 140, 1, 4096),
-            "max_duration_seconds": _read_env_int(env, "SOCIAL_MAX_DURATION_SECONDS", 3600, 60, 43200),
-            "max_concurrent_downloads": _read_env_int(env, "SOCIAL_MAX_CONCURRENT_DOWNLOADS", 2, 1, 4),
-            "transcode_timeout_seconds": _read_env_int(env, "SOCIAL_TRANSCODE_TIMEOUT_SECONDS", 240, 60, 1800),
-        }
-    return {
-        "max_file_mb": _read_env_int(env, "MAX_FILE_MB", 140, 1, 8192),
-        "max_duration_seconds": _read_env_int(env, "MAX_DURATION_SECONDS", 3600, 60, 43200),
-        "max_concurrent_downloads": _read_env_int(env, "MAX_CONCURRENT_DOWNLOADS", 2, 1, 4),
-        "transcode_timeout_seconds": _read_env_int(env, "TRANSCODE_TIMEOUT_SECONDS", 240, 60, 3600),
-    }
-
-
-def _read_env_int(env: dict[str, str], name: str, default: int, minimum: int, maximum: int) -> int:
-    try:
-        value = int(str(env.get(name, default)).strip())
-    except (TypeError, ValueError):
-        value = default
-    return max(minimum, min(maximum, value))
-
-
-_ACTIVE_LIMITS = _role_limits(SERVICE_ROLE)
-MAX_FILE_MB = _ACTIVE_LIMITS["max_file_mb"]
-MAX_FILE_BYTES = MAX_FILE_MB * 1024 * 1024
-MAX_DURATION_SECONDS = _ACTIVE_LIMITS["max_duration_seconds"]
-MAX_CONCURRENT = _ACTIVE_LIMITS["max_concurrent_downloads"]
-TRANSCODE_TIMEOUT_SECONDS = _ACTIVE_LIMITS["transcode_timeout_seconds"]
-
 HOSTS = {
     "youtube.com", "youtu.be", "youtube-nocookie.com",
     "instagram.com", "instagr.am",
@@ -170,9 +132,6 @@ app.add_middleware(
 )
 
 download_slots = threading.BoundedSemaphore(MAX_CONCURRENT)
-# Link inspection uses an independent pool so metadata checks cannot consume download slots.
-INSPECT_MAX_CONCURRENT = max(1, min(8, int(os.getenv("INSPECT_MAX_CONCURRENT", "4"))))
-inspect_slots = threading.BoundedSemaphore(INSPECT_MAX_CONCURRENT)
 # Preview punya jatah sendiri: Safari/iOS mengirim banyak request Range paralel
 # untuk satu video. Kalau berbagi slot (1) dan limit (20/5 menit) dengan unduhan,
 # preview langsung kena 429 dan video tidak bisa diputar.
@@ -1815,25 +1774,6 @@ def _preview_url(info: dict, platform: str) -> str | None:
     return None
 
 
-def _preview_direct_url(info: dict | None, platform: str) -> str | None:
-    """Return a direct browser preview only when no server-only auth headers are required.
-
-    Native video playback can request byte ranges from the media CDN directly. When
-    extractor metadata says the origin needs cookies, authorization, referer, or
-    origin headers, keep the normal Petik range proxy as the reliable fallback.
-    YouTube remains proxied because its signed/PO-token stream URLs are more fragile.
-    """
-    if not isinstance(info, dict) or platform == "youtube":
-        return None
-    headers = info.get("http_headers") or {}
-    if not isinstance(headers, dict):
-        return None
-    restricted = {"authorization", "cookie", "proxy-authorization", "referer", "origin", "x-csrf-token"}
-    if any(str(key).strip().lower() in restricted for key in headers):
-        return None
-    return _preview_url(info, platform)
-
-
 def _direct_media_urls(info: dict | None, platform: str) -> dict[str, str | None]:
     """Return independently usable progressive media URLs, even if Petik's save pipeline later fails."""
     if not isinstance(info, dict):
@@ -3329,7 +3269,7 @@ def _transcode_media_file(path: Path, media_type: str, settings: dict, max_bytes
     if not ffmpeg:
         raise RuntimeError("FFmpeg belum tersedia di server untuk mengubah format atau kualitas media.")
     try:
-        result = subprocess.run(args, capture_output=True, text=True, timeout=TRANSCODE_TIMEOUT_SECONDS, check=False)
+        result = subprocess.run(args, capture_output=True, text=True, timeout=240, check=False)
         if result.returncode != 0 or not output.exists() or output.stat().st_size <= 0:
             detail = (result.stderr or "Konversi media gagal.").strip().splitlines()[-1][:220]
             raise RuntimeError(detail)
@@ -3386,7 +3326,7 @@ def _extract_audio_from_video_file(path: Path) -> Path:
         args += ["-movflags", "+faststart"]
     args += [str(output)]
     try:
-        result = subprocess.run(args, capture_output=True, text=True, timeout=TRANSCODE_TIMEOUT_SECONDS, check=False)
+        result = subprocess.run(args, capture_output=True, text=True, timeout=240, check=False)
         if result.returncode != 0 or not output.exists() or output.stat().st_size <= 0:
             detail = (result.stderr or "").strip().splitlines()
             reason = detail[-1][:180] if detail else "Video tidak memiliki trek audio yang dapat diekstrak."
@@ -4723,7 +4663,6 @@ def _inspect_payload(url: str, platform: str) -> dict:
         "duration": (info or {}).get("duration"),
         "thumbnail": _safe_thumbnail(info or {}) or next((item.get("thumbnail") for item in media_items if item.get("thumbnail")), None),
         "previewUrl": _preview_url(info, platform) if info else None,
-        "previewDirectUrl": _preview_direct_url(info, platform) if info else None,
         "directUrls": _direct_media_urls(info, platform),
         "videoOptions": videos,
         "audioOptions": audios,
@@ -5146,19 +5085,12 @@ def _extract_error(exc: Exception, platform: str):
     return _error(code, message, status_code, platform, response_headers)
 
 
-def _acquire(request: Request, slots=None, busy_message: str | None = None):
-    """Acquire an operation-specific slot after applying the shared request rate limit."""
+def _acquire(request: Request):
     _cleanup_expired()
     if _rate_limited(_client_key(request)):
         return _error("error.api.rate.limit", "Terlalu banyak permintaan. Tunggu sebentar, lalu coba lagi.", 429)
-    semaphore = slots or download_slots
-    if not semaphore.acquire(blocking=False):
-        return _error(
-            "error.api.rate.limit",
-            busy_message or "Server sedang memproses unduhan lain. Coba lagi sebentar.",
-            429,
-            headers={"Retry-After": "5"},
-        )
+    if not download_slots.acquire(blocking=False):
+        return _error("error.api.rate.limit", "Server sedang memproses unduhan lain. Coba lagi sebentar.", 429)
     return None
 
 
@@ -5202,7 +5134,6 @@ def server_info(request: Request):
             "role": SERVICE_ROLE,
             "services": SERVICES,
             "durationLimit": MAX_DURATION_SECONDS,
-            "maxFileMB": MAX_FILE_MB,
             "features": features,
         },
         "git": {"remote": "Petik Universal Extractor"},
@@ -5346,28 +5277,6 @@ def health():
         "version": APP_VERSION,
         "role": SERVICE_ROLE,
         "services": SERVICES,
-        "previewDelivery": {
-            "directWhenSafe": True,
-            "youtubeUsesProxy": True,
-            "proxyFallback": True,
-            "note": "Social video preview uses its public CDN directly only when extractor metadata does not require server-only auth headers; otherwise it uses the byte-range proxy.",
-        },
-        "downloadLimits": {
-            "maxFileMB": MAX_FILE_MB,
-            "maxDurationSeconds": MAX_DURATION_SECONDS,
-            "maxDurationMinutes": MAX_DURATION_SECONDS // 60,
-            "maxConcurrentDownloads": MAX_CONCURRENT,
-            "transcodeTimeoutSeconds": TRANSCODE_TIMEOUT_SECONDS,
-            "scope": "youtube-only" if SERVICE_ROLE == "youtube" else "social-only" if SERVICE_ROLE == "social" else "all-services",
-        },
-        "requestCapacity": {
-            "downloadSlots": MAX_CONCURRENT,
-            "downloadSlotsAvailable": max(0, int(getattr(download_slots, "_value", MAX_CONCURRENT))),
-            "inspectSlots": INSPECT_MAX_CONCURRENT,
-            "inspectSlotsAvailable": max(0, int(getattr(inspect_slots, "_value", INSPECT_MAX_CONCURRENT))),
-            "previewSlots": PREVIEW_MAX_CONCURRENT,
-            "note": "Inspeksi metadata memakai slot terpisah dan tidak mengurangi kapasitas unduhan.",
-        },
         "engine": "yt-dlp+gallery-dl+ffmpeg+pot-providers",
         "ffmpegAvailable": bool(shutil.which("ffmpeg")),
         "mediaOutputOptions": {
@@ -5611,7 +5520,7 @@ def youtube_network_diagnostics(request: Request):
 
 @app.post("/api/inspect")
 def inspect_media(payload: dict, request: Request):
-    limited = _acquire(request, slots=inspect_slots, busy_message="Server sedang memeriksa tautan lain. Coba lagi sebentar.")
+    limited = _acquire(request)
     if limited:
         return limited
     try:
@@ -5624,7 +5533,7 @@ def inspect_media(payload: dict, request: Request):
         except Exception as exc:
             return _extract_error(exc, platform)
     finally:
-        inspect_slots.release()
+        download_slots.release()
 
 
 @app.post("/api/gallery/download")

@@ -3,7 +3,7 @@
 # then start the Petik API. None of these helper ports are publicly exposed.
 set -u
 
-# --- Peran service (v1.29): youtube | social | all ---
+# --- Peran service (v1.19): youtube | social | all ---
 # PETIK_ROLE dibaca dulu; bila kosong, nama service Render yang memuat "yt"/"youtube"
 # otomatis menjadi youtube. Peran social tidak butuh WARP maupun BgUtils, jadi
 # keduanya dimatikan agar RAM Render Free (512 MB) tidak terbuang.
