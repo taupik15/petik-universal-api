@@ -61,7 +61,7 @@ def test_health_endpoint_and_version():
     response = client.get("/health")
     assert response.status_code == 200
     assert response.json()["status"] == "healthy"
-    assert response.json()["version"] == "1.22.0"
+    assert response.json()["version"] == "1.24.0"
     assert "javascriptRuntime" in response.json()
     assert response.json()["youtubePoTokenProvider"] == "bgutil-http"
     assert isinstance(response.json()["youtubePoTokenProviderReady"], bool)
@@ -152,7 +152,7 @@ def test_inspect_returns_actual_format_choices(monkeypatch):
     assert body["previewUrl"] is None
     assert body["videoOptions"][0]["id"] == "max"
     assert {item["id"] for item in body["videoOptions"]} >= {"720", "1080", "360"}
-    assert body["audioOptions"] == [{"id": "best", "label": "MP3 · kualitas terbaik"}]
+    assert body["audioOptions"] == []  # audio track milik video bukan lampiran audio terpisah
 
 
 
@@ -463,7 +463,7 @@ def test_inspect_combines_video_and_photo_gallery(monkeypatch):
     response = client.post("/api/inspect", json={"url": "https://www.instagram.com/p/ABC123/"})
     assert response.status_code == 200
     body = response.json()
-    assert body["videoOptions"]
+    assert body["videoOptions"] == []  # video ikut Carousel karena postingan berisi beberapa media
     assert len(body["photoItems"]) == 2
 
 
@@ -716,6 +716,183 @@ def test_threads_mixed_parser_preserves_photo_video_order_and_direct_urls():
     assert [item["mediaIndex"] for item in api._media_photo_alias(items)] == [1, 3]
 
 
+
+# v1.23.0 Threads share redirect and mixed carousel regression coverage.
+def _threads_seven_item_share_fixture(video_first=True):
+    import json
+    entries = [
+        {"media_type": 2, "video_versions": [{"url": "https://video.cdninstagram.com/first.mp4", "width": 1080, "height": 1920}]}
+    ] if video_first else []
+    photos = [
+        {"media_type": 1, "image_versions2": {"candidates": [
+            {"url": f"https://scontent.cdninstagram.com/photo-{index}.jpg", "width": 1080, "height": 1350}
+        ]}}
+        for index in range(1, 7)
+    ]
+    entries.extend(photos)
+    if not video_first:
+        entries.append({"media_type": 2, "video_versions": [{"url": "https://video.cdninstagram.com/last.mp4", "width": 1080, "height": 1920}]})
+    post = {"code": "REALPOST123", "media_type": 8, "carousel_media": entries}
+    avatar = "https://scontent.cdninstagram.com/v/t51.2885-19/profile-avatar.jpg"
+    return (
+        '<html><head>'
+        f'<meta property="og:image" content="{avatar}">'
+        '</head><body><script type="application/json" data-sjs>'
+        + json.dumps({"data": {"post": post}})
+        + '</script></body></html>'
+    )
+
+
+def test_threads_share_uses_final_redirect_url_when_og_url_is_missing():
+    share = "https://www.threads.com/share/_uTw4S7yB"
+    final = "https://www.threads.com/@demo/post/REALPOST123"
+    html = _threads_seven_item_share_fixture(video_first=True)
+    assert api._threads_page_shortcode(share, html, final_url=final) == "REALPOST123"
+    items = api._threads_media_items(share, html, final_url=final)
+    assert len(items) == 7
+    assert [item["type"] for item in items] == ["video"] + ["photo"] * 6
+    assert [item["sourceIndex"] for item in items] == list(range(1, 8))
+    assert items[0]["url"].endswith("first.mp4")
+    assert all("profile-avatar" not in item["url"] for item in items)
+
+
+
+
+def test_threads_inspect_exposes_full_seven_item_mixed_carousel(monkeypatch):
+    no_rate_limit(monkeypatch)
+    share = "https://www.threads.com/share/_uTw4S7yB"
+    final = "https://www.threads.com/@demo/post/REALPOST123"
+    monkeypatch.setattr(api, "_extract_info", lambda _url: (_ for _ in ()).throw(RuntimeError("fixture: no standalone info")))
+    monkeypatch.setattr(api, "_fetch_threads_page_with_url", lambda _url: (_threads_seven_item_share_fixture(True), final))
+    response = client.post("/api/inspect", json={"url": share})
+    assert response.status_code == 200
+    body = response.json()
+    assert body["galleryAvailable"] is True
+    assert body["mediaCounts"] == {"total": 7, "photos": 6, "videos": 1, "audios": 0}
+    assert [item["type"] for item in body["mediaItems"]] == ["video"] + ["photo"] * 6
+    assert body["previewUrl"] is None
+
+
+def test_threads_mixed_carousel_hides_duplicate_standalone_video_save_options(monkeypatch):
+    no_rate_limit(monkeypatch)
+    share = "https://www.threads.com/share/_uTw4S7yB"
+    final = "https://www.threads.com/@demo/post/REALPOST123"
+    monkeypatch.setattr(api, "_extract_info", lambda _url: {
+        "id": "REALPOST123", "title": "Mixed Threads post", "thumbnail": "https://scontent.cdninstagram.com/preview.jpg",
+        "formats": [{"format_id": "720", "height": 720, "vcodec": "avc1", "acodec": "mp4a", "ext": "mp4", "url": "https://video.cdninstagram.com/first.mp4"}],
+    })
+    monkeypatch.setattr(api, "_fetch_threads_page_with_url", lambda _url: (_threads_seven_item_share_fixture(True), final))
+    response = client.post("/api/inspect", json={"url": share})
+    assert response.status_code == 200
+    body = response.json()
+    assert body["previewUrl"] == "https://video.cdninstagram.com/first.mp4"
+    assert body["videoOptions"] == []
+    assert body["mediaCounts"] == {"total": 7, "photos": 6, "videos": 1, "audios": 0}
+
+def test_threads_root_video_is_combined_with_carousel_photo_slides():
+    import json
+    post = {
+        "code": "ROOTVIDEO123", "media_type": 8,
+        "video_versions": [{"url": "https://video.cdninstagram.com/post-level-first.mp4", "width": 1080, "height": 1920}],
+        "carousel_media": [
+            {"media_type": 1, "image_versions2": {"candidates": [{"url": f"https://scontent.cdninstagram.com/root-photo-{i}.jpg", "width": 1000, "height": 1200}]}}
+            for i in range(1, 7)
+        ],
+    }
+    html = '<script type="application/json">' + json.dumps({"post": post}) + '</script>'
+    items = api._threads_media_items("https://www.threads.com/@demo/post/ROOTVIDEO123", html)
+    assert len(items) == 7
+    assert [item["type"] for item in items] == ["video"] + ["photo"] * 6
+    assert items[0]["url"].endswith("post-level-first.mp4")
+
+def test_threads_share_preserves_photo_video_order_when_video_is_last():
+    share = "https://www.threads.com/share/_uTw4S7yB"
+    final = "https://www.threads.com/@demo/post/REALPOST123"
+    items = api._threads_media_items(share, _threads_seven_item_share_fixture(video_first=False), final_url=final)
+    assert len(items) == 7
+    assert [item["type"] for item in items] == ["photo"] * 6 + ["video"]
+    assert items[-1]["url"].endswith("last.mp4")
+
+
+def test_threads_exact_target_post_selected_from_multiple_embedded_posts():
+    import json
+    unrelated = {"code": "UNRELATED", "media_type": 2, "video_versions": [{"url": "https://video.cdninstagram.com/unrelated.mp4"}]}
+    target = {"code": "REALPOST123", "media_type": 8, "carousel_media": [
+        {"media_type": 1, "image_versions2": {"candidates": [{"url": "https://scontent.cdninstagram.com/target.jpg", "width": 1000, "height": 1000}]}}
+    ]}
+    html = '<script type="application/json">' + json.dumps({"posts": [unrelated, target]}) + '</script>'
+    items = api._threads_media_items(
+        "https://www.threads.com/share/BAa5lBMpab", html,
+        final_url="https://www.threads.com/@demo/post/REALPOST123",
+    )
+    assert len(items) == 1
+    assert items[0]["url"].endswith("target.jpg")
+
+
+def test_threads_does_not_use_avatar_fallback_when_target_is_ambiguous():
+    import json
+    avatar = "https://scontent.cdninstagram.com/v/t51.2885-19/profile-avatar.jpg"
+    unrelated = {"code": "UNRELATED", "media_type": 2, "video_versions": [{"url": "https://video.cdninstagram.com/unrelated.mp4"}]}
+    html = (
+        f'<meta property="og:image" content="{avatar}">'
+        '<script data-sjs type="application/json">' + json.dumps({"posts": [unrelated, {"code": "OTHER", "image_versions2": {"candidates": [{"url": avatar}]}}]}) + '</script>'
+    )
+    items = api._threads_media_items("https://www.threads.com/share/UNKNOWN", html)
+    assert items == []
+
+
+
+def test_threads_profile_avatar_in_selected_post_is_not_counted_as_a_slide():
+    import json
+    post = {"code": "AVATARTEST", "media_type": 8, "carousel_media": [
+        {"media_type": 1, "image_versions2": {"candidates": [{"url": "https://scontent.cdninstagram.com/v/t51.2885-19/avatar.jpg", "width": 320, "height": 320}]}},
+        {"media_type": 1, "image_versions2": {"candidates": [{"url": "https://scontent.cdninstagram.com/real-post-photo.jpg", "width": 1080, "height": 1350}]}},
+    ]}
+    html = '<script type="application/json">' + json.dumps({"post": post}) + '</script>'
+    items = api._threads_media_items("https://www.threads.com/@demo/post/AVATARTEST", html)
+    assert len(items) == 1
+    assert items[0]["url"].endswith("real-post-photo.jpg")
+
+def test_threads_open_graph_fallback_rejects_profile_avatar_url():
+    avatar = "https://scontent.cdninstagram.com/v/t51.2885-19/profile-avatar.jpg"
+    html = f'<meta property="og:image" content="{avatar}">'
+    assert api._threads_media_items("https://www.threads.com/share/UNKNOWN", html) == []
+
+
+def test_threads_graphql_sidecar_mixed_media_shape_is_supported():
+    import json
+    post = {
+        "shortcode": "SIDE123",
+        "edge_sidecar_to_children": {"edges": [
+            {"node": {"is_video": False, "display_url": "https://scontent.cdninstagram.com/side-photo.jpg"}},
+            {"node": {"is_video": True, "video_url": "https://video.cdninstagram.com/side-video.mp4"}},
+        ]},
+    }
+    html = '<script type="application/json">' + json.dumps({"data": post}) + '</script>'
+    items = api._threads_media_items("https://www.threads.com/@demo/post/SIDE123", html)
+    assert [item["type"] for item in items] == ["photo", "video"]
+
+
+def test_threads_fetch_returns_final_redirect_url(monkeypatch):
+    import httpx
+    original_client = httpx.Client
+    calls = []
+
+    def handler(request):
+        calls.append(str(request.url))
+        if request.url.path == "/share/SHORT123":
+            return httpx.Response(302, headers={"Location": "/@demo/post/FINAL123"})
+        return httpx.Response(200, text="<html>ok</html>")
+
+    def client_factory(**kwargs):
+        return original_client(transport=httpx.MockTransport(handler), **kwargs)
+
+    monkeypatch.setattr(api.httpx, "Client", client_factory)
+    html, final_url = api._fetch_threads_page_with_url("https://www.threads.com/share/SHORT123")
+    assert "ok" in html
+    assert final_url == "https://www.threads.com/@demo/post/FINAL123"
+    assert len(calls) == 2
+
 def test_threads_gallery_requires_safe_cdn_hosts():
     assert api._safe_threads_media_url("https://scontent.cdninstagram.com/photo.jpg")
     assert api._safe_threads_media_url("https://video.fna.fbcdn.net/photo.jpg")
@@ -729,7 +906,7 @@ def test_threads_inspect_returns_photo_items_without_ytdlp(monkeypatch):
     def unavailable(_url):
         raise RuntimeError("Unsupported URL")
     monkeypatch.setattr(api, "_extract_info", unavailable)
-    monkeypatch.setattr(api, "_fetch_threads_page", lambda _url: _threads_fixture_html())
+    monkeypatch.setattr(api, "_fetch_threads_page_with_url", lambda _url: (_threads_fixture_html(), "https://www.threads.com/@demo/post/THREAD123"))
     response = client.post("/api/inspect", json={"url": "https://www.threads.com/share/SHARE123"})
     assert response.status_code == 200
     body = response.json()
@@ -836,7 +1013,7 @@ def test_instagram_public_fallback_uses_anonymous_graphql_session(monkeypatch):
 
 def test_health_reports_gallery_and_public_fallback_capabilities():
     body = client.get("/health").json()
-    assert body["version"] == "1.22.0"
+    assert body["version"] == "1.24.0"
     assert body["youtubeClientFallbacks"] in (
         ["tv_samsung", "visionos", "web", "web_embedded"],
         ["tv_samsung", "visionos", "web", "mweb", "web_embedded"],
@@ -1558,7 +1735,7 @@ def test_bgutil_provider_status_rejects_version_mismatch(monkeypatch):
 
 def test_health_exposes_v111_youtube_diagnostics_without_sensitive_fields():
     payload = client.get("/health").json()
-    assert payload["version"] == "1.22.0"
+    assert payload["version"] == "1.24.0"
     assert "youtubePoTokenTelemetryAvailable" in payload
     assert payload["youtubeForceIPv4"] is True
     assert payload["youtubeWpc"]["runtimeEnabled"] is False
@@ -2601,7 +2778,7 @@ def test_health_exposes_boot_id_without_token_value(monkeypatch):
     assert "rahasia" not in json.dumps(body)
 
 
-# Petik 1.22.0 format/quality controls and Threads resolver regressions.
+# Petik 1.22.0 format/quality controls and v1.23.0 Threads resolver regressions.
 def test_gallery_settings_default_to_original_quality():
     assert api._gallery_settings({}) == {
         "photoFormat": "original", "photoResolution": "max", "videoFormat": "original",
@@ -2778,3 +2955,230 @@ def test_video_resolution_conversion_does_not_upscale(tmp_path):
     ], capture_output=True, text=True, check=True, timeout=30)
     assert probe.stdout.strip() == "160,90"
     assert output.exists() and output.stat().st_size > 0
+
+# v1.24.0 universal single-media menu and yt-dlp mixed playlist coverage.
+
+def test_ytdlp_gallery_media_items_preserves_video_audio_order_and_page_links():
+    info = {"_petik_entries": [
+        {
+            "webpage_url": "https://www.tiktok.com/@demo/video/111",
+            "url": "https://v16.tiktokcdn.com/clip-1.mp4",
+            "ext": "mp4", "vcodec": "avc1", "acodec": "none",
+            "thumbnail": "https://p16-sign.tiktokcdn.com/clip-1.jpg",
+        },
+        {
+            "webpage_url": "https://www.tiktok.com/@demo/video/222",
+            "url": "https://v16.tiktokcdn.com/clip-2.mp4",
+            "ext": "mp4", "vcodec": "avc1", "acodec": "none",
+        },
+    ]}
+    items = api._ytdlp_gallery_media_items(info, "tiktok")
+    assert [item["type"] for item in items] == ["video", "video"]
+    assert [item["downloadUrl"] for item in items] == [entry["webpage_url"] for entry in info["_petik_entries"]]
+    assert all(item["downloadMethod"] == "yt-dlp" for item in items)
+
+
+def test_ytdlp_gallery_media_items_recognizes_independent_audio_entry():
+    info = {"_petik_entries": [
+        {
+            "webpage_url": "https://vimeo.com/111",
+            "url": "https://cdn.example/clip.mp4", "ext": "mp4",
+            "vcodec": "avc1", "acodec": "none",
+        },
+        {
+            "webpage_url": "https://vimeo.com/222",
+            "url": "https://cdn.example/track.m4a", "ext": "m4a",
+            "vcodec": "none", "acodec": "aac",
+        },
+    ]}
+    items = api._ytdlp_gallery_media_items(info, "vimeo")
+    assert [item["type"] for item in items] == ["video", "audio"]
+    assert all(item["downloadMethod"] == "yt-dlp" for item in items)
+
+
+def test_ytdlp_gallery_media_items_does_not_expose_cdn_only_playlist_entries():
+    info = {"_petik_entries": [
+        {"url": "https://cdn.example/one.mp4", "ext": "mp4"},
+        {"url": "https://cdn.example/two.mp4", "ext": "mp4"},
+    ]}
+    assert api._ytdlp_gallery_media_items(info, "tiktok") == []
+
+
+def test_ytdlp_gallery_download_reextracts_video_and_audio_items(monkeypatch, tmp_path):
+    monkeypatch.setattr(api, "TEMP_ROOT", tmp_path)
+    tmp_path.mkdir(exist_ok=True)
+    calls = []
+
+    def fake_download(url, mode, quality, output_format="original", audio_quality="best"):
+        source_dir = tmp_path / f"source-{len(calls)}"
+        source_dir.mkdir()
+        suffix = ".mp4" if mode == "video" else ".m4a"
+        source = source_dir / f"media{suffix}"
+        source.write_bytes(b"media-data")
+        calls.append((url, mode, quality, output_format, audio_quality))
+        return source, source.name, {"title": "demo"}
+
+    monkeypatch.setattr(api, "_download_media", fake_download)
+    items = [
+        {"id": 1, "type": "video", "downloadUrl": "https://www.tiktok.com/@demo/video/111"},
+        {"id": 2, "type": "video", "downloadUrl": "https://www.tiktok.com/@demo/video/222"},
+        {"id": 3, "type": "audio", "downloadUrl": "https://vimeo.com/333"},
+    ]
+    job, files, failures = api._download_ytdlp_gallery_items(
+        "https://www.tiktok.com/@demo/video/111", "tiktok", items, [1, 2],
+    )
+    assert [call[1:4] for call in calls] == [("video", "max", "original"), ("video", "max", "original")]
+    assert len(files) == 2 and not failures
+    assert all(path.suffix == ".mp4" for path in files)
+    assert all(path.exists() for path in files)
+    import shutil
+    shutil.rmtree(job, ignore_errors=True)
+
+
+def test_ytdlp_video_download_uses_bestvideo_plus_bestaudio_for_embedded_sound(monkeypatch, tmp_path):
+    captured = {}
+
+    class FakeYDL:
+        def __init__(self, options):
+            captured.update(options)
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+        def extract_info(self, url, download=True):
+            output = Path(self.options["outtmpl"].replace("%(id)s.%(ext)s", "clip.mp4"))
+            output.write_bytes(b"muxed-video")
+            return {"id": "clip", "title": "Clip", "ext": "mp4"}
+        @property
+        def options(self):
+            return captured
+
+    monkeypatch.setattr(api, "YoutubeDL", FakeYDL)
+    monkeypatch.setattr(api, "TEMP_ROOT", tmp_path)
+    path, _, _ = api._download_media_impl("https://www.tiktok.com/@demo/video/111", "video", "max")
+    assert captured["format"] == "bestvideo+bestaudio/best"
+    assert path.exists()
+    shutil = __import__("shutil")
+    shutil.rmtree(path.parent, ignore_errors=True)
+
+
+def test_inspect_single_audio_exposes_audio_only_menu_and_media_preview(monkeypatch):
+    no_rate_limit(monkeypatch)
+    monkeypatch.setattr(api, "_extract_info", lambda _url: {
+        "id": "track", "title": "Single track", "webpage_url": "https://vimeo.com/123",
+        "formats": [{"ext": "m4a", "url": "https://cdn.example/track.m4a", "vcodec": "none", "acodec": "aac"}],
+    })
+    monkeypatch.setattr(api, "_gallery_list_media", lambda _url, _platform: [])
+    response = client.post("/api/inspect", json={"url": "https://vimeo.com/123"})
+    assert response.status_code == 200
+    body = response.json()
+    assert body["videoOptions"] == []
+    assert body["audioOptions"]
+    assert body["mediaCounts"]["total"] == 0  # single audio remains a native Save Audio result
+
+
+
+def test_inspect_single_photo_keeps_single_item_for_photo_preview_and_save(monkeypatch):
+    no_rate_limit(monkeypatch)
+    monkeypatch.setattr(api, "_extract_info", lambda _url: {"id": "photo", "title": "One photo"})
+    monkeypatch.setattr(api, "_instagram_public_media", lambda _url: [{
+        "id": 1, "sourceIndex": 1, "type": "photo", "url": "https://scontent.cdninstagram.com/one.jpg",
+        "directUrl": "https://scontent.cdninstagram.com/one.jpg", "thumbnail": "https://scontent.cdninstagram.com/one.jpg",
+        "extension": "jpg",
+    }])
+    response = client.post("/api/inspect", json={"url": "https://www.instagram.com/p/ABC123/"})
+    assert response.status_code == 200
+    body = response.json()
+    assert len(body["mediaItems"]) == 1
+    assert body["mediaItems"][0]["type"] == "photo"
+    assert body["videoOptions"] == [] and body["audioOptions"] == []
+    assert body["mediaCounts"] == {"total": 1, "photos": 1, "videos": 0, "audios": 0}
+
+
+def test_meta_gallery_yt_dlp_item_uses_page_extraction_for_video_sound(monkeypatch, tmp_path):
+    monkeypatch.setattr(api, "TEMP_ROOT", tmp_path)
+    calls = []
+
+    def fake_download(url, mode, quality, output_format="original", audio_quality="best"):
+        source_dir = tmp_path / "yt-dlp-source"
+        source_dir.mkdir(exist_ok=True)
+        source = source_dir / "merged.mp4"
+        source.write_bytes(b"video-plus-audio")
+        calls.append((url, mode, quality, output_format))
+        return source, "merged.mp4", {"title": "Merged"}
+
+    monkeypatch.setattr(api, "_download_media", fake_download)
+    item = {
+        "id": 1, "type": "video", "url": "https://cdn.example/video-only.mp4",
+        "directUrl": "https://cdn.example/video-only.mp4", "extension": "mp4",
+        "downloadMethod": "yt-dlp", "downloadUrl": "https://www.instagram.com/reel/ABC123/",
+    }
+    job, files, failures = api._download_meta_media_items(
+        "https://www.instagram.com/p/ABC123/", "instagram", [item], [1],
+    )
+    assert calls == [("https://www.instagram.com/reel/ABC123/", "video", "max", "original")]
+    assert len(files) == 1 and files[0].read_bytes() == b"video-plus-audio"
+    assert not failures
+    import shutil
+    shutil.rmtree(job, ignore_errors=True)
+
+
+def test_inspect_two_video_playlist_hides_standalone_video_and_audio_actions(monkeypatch):
+    no_rate_limit(monkeypatch)
+    monkeypatch.setattr(api, "_extract_info", lambda _url: {
+        "id": "playlist", "title": "Two clips", "formats": [
+            {"format_id": "muxed", "ext": "mp4", "vcodec": "avc1", "acodec": "mp4a", "url": "https://cdn.example/one.mp4"},
+        ],
+        "_petik_entries": [
+            {"webpage_url": "https://www.tiktok.com/@demo/video/111", "url": "https://cdn.example/one.mp4", "ext": "mp4", "vcodec": "avc1", "acodec": "none"},
+            {"webpage_url": "https://www.tiktok.com/@demo/video/222", "url": "https://cdn.example/two.mp4", "ext": "mp4", "vcodec": "avc1", "acodec": "none"},
+        ],
+    })
+    response = client.post("/api/inspect", json={"url": "https://www.tiktok.com/@demo/video/111"})
+    assert response.status_code == 200
+    body = response.json()
+    assert len(body["mediaItems"]) == 2
+    assert body["mediaCounts"] == {"total": 2, "photos": 0, "videos": 2, "audios": 0}
+    assert body["videoOptions"] == [] and body["audioOptions"] == []
+
+
+def test_gallery_download_routes_non_gallery_playlist_through_ytdlp(monkeypatch, tmp_path):
+    no_rate_limit(monkeypatch)
+    monkeypatch.setattr(api, "TEMP_ROOT", tmp_path)
+    monkeypatch.setattr(api, "_extract_info", lambda _url: {
+        "id": "playlist", "title": "Two videos", "_petik_entries": [
+            {"webpage_url": "https://www.tiktok.com/@demo/video/111", "url": "https://cdn.example/one.mp4", "ext": "mp4", "vcodec": "avc1", "acodec": "none"},
+            {"webpage_url": "https://www.tiktok.com/@demo/video/222", "url": "https://cdn.example/two.mp4", "ext": "mp4", "vcodec": "avc1", "acodec": "none"},
+        ],
+    })
+    def fake_download(_url, platform, items, indices, payload=None):
+        assert platform == "tiktok"
+        assert [item["type"] for item in items] == ["video", "video"]
+        assert indices == [1, 2]
+        job = tmp_path / "gallery-job"
+        job.mkdir()
+        files = [job / "video-001.mp4", job / "video-002.mp4"]
+        for index, path in enumerate(files, 1):
+            path.write_bytes(f"video-{index}".encode())
+        return job, files, []
+    monkeypatch.setattr(api, "_download_ytdlp_gallery_items", fake_download)
+    monkeypatch.setattr(api, "_apply_gallery_settings", lambda files, _payload: (files, []))
+    monkeypatch.setattr(api, "_store_file", lambda _path, _name: "offline-test-token")
+    response = client.post("/api/gallery/download", json={
+        "url": "https://www.tiktok.com/@demo/video/111", "indices": [1, 2], "zip": False,
+    })
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "ready" and body["count"] == 2
+    assert [item["filename"] for item in body["files"]] == ["video-001.mp4", "video-002.mp4"]
+
+
+def test_ytdlp_primary_video_item_uses_post_page_for_muxed_download(monkeypatch):
+    monkeypatch.setattr(api, "_direct_media_urls", lambda _info, _platform: {"video": "https://cdn.example/preview.mp4", "audio": None})
+    item = api._ytdlp_primary_video_item({
+        "webpage_url": "https://www.instagram.com/p/ABC123/",
+        "thumbnail": "https://cdn.example/thumb.jpg", "duration": 8,
+    }, source_index=3, platform="instagram")
+    assert item["url"] == "https://cdn.example/preview.mp4"
+    assert item["downloadMethod"] == "yt-dlp"
+    assert item["downloadUrl"] == "https://www.instagram.com/p/ABC123/"
