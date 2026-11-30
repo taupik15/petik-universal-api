@@ -1,0 +1,27 @@
+Petik Website v3.11.0 (API companion v1.22.0)
+v3.11.0:
+- Pengaturan format dan kualitas untuk foto, video, dan audio; default mempertahankan media asli dengan kualitas sumber tertinggi yang tersedia.
+- Pengaturan per kategori berlaku pada pilihan multi-media; unduh satu per satu dan ZIP tetap ditangani browser.
+- Dukungan item audio pada manifest galeri dan konversi format/kualitas menggunakan FFmpeg yang sudah tersedia pada image API.
+- Threads: deteksi shortcode /t/ dan fallback metadata Open Graph untuk foto/video publik.
+- API v1.22.0 menerapkan pengaturan format/kualitas pada unduhan tunggal dan galeri multi-media.
+v3.10.1:
+- Unduhan YouTube memakai tautan berkas server secara langsung melalui browser, bukan mengambil seluruh stream menjadi Blob di halaman Petik.
+- Token unduhan Petik dipastikan diarahkan ke service yang membuat tokennya.
+- Unduhan multi-item tanpa ZIP menampilkan tautan terpisah untuk setiap file agar browser mobile tidak memblokir item kedua dan seterusnya.
+- ZIP tetap diunduh sebagai satu berkas.
+- Kegagalan HTTP 404 saat menyiapkan unduhan YouTube menampilkan pesan spesifik dan opsi coba lagi; tidak lagi disamakan dengan platform tidak didukung.
+- Memerlukan API Petik v1.21.1.
+Theme: warm cream / ivory / terracotta (unchanged)
+v3.10.0:
+- Pemulihan server YouTube dari web: mode Otomatis (restart sekali + ulang Ambil) atau Manual (tombol), diatur di Pengaturan
+- Opsi "Kode restart" untuk restart paksa; manual via dashboard Render tetap bisa
+- Butuh Petik Universal API v1.21.0 di server YouTube
+v3.9.0:
+- Dua server: YouTube -> https://petik-universal-api-i3u5.onrender.com, semua platform lain -> https://petik-universal-api-masx.onrender.com
+- Server YouTube hanya dibangunkan saat tautan YouTube ditempel (hemat jam Render Free)
+- Pengaturan menampilkan status kedua server
+- Aset lama yang tidak dipakai dibuang (v3, v3_3 s/d v3_6, index-BPhoLowD.js, petik.css, dst.)
+- Butuh Petik Universal API v1.19.0 di kedua server
+v3.8.0:
+- Tombol "Buka di Aplikasi {Platform}", unduhan lewat browser, status proses nyata (/api/progress), kualitas bawaan 720p
