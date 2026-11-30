@@ -1,4 +1,4 @@
-# Petik v1.19: satu entri service dipakai bersama oleh kedua server (YouTube dan sosmed).
+# Petik v1.29: satu definisi backend dipakai oleh dua service Render dengan limit berbasis PETIK_ROLE.
 # PETIK_ROLE sengaja sync:false: isi manual di dashboard Render per service
 #   server YouTube -> youtube, server sosmed -> social
 # Peran social otomatis mematikan WARP dan BgUtils di start.sh, jadi nilai di bawah aman untuk keduanya.
@@ -18,18 +18,30 @@ services:
         sync: false
       - key: ALLOWED_ORIGINS
         value: "https://taupikh1.github.io,https://taupik15.github.io"
-      - key: MAX_FILE_MB
+      - key: YOUTUBE_MAX_FILE_MB
+        value: "512"
+      - key: YOUTUBE_MAX_DURATION_SECONDS
+        value: "7200"
+      - key: YOUTUBE_MAX_CONCURRENT_DOWNLOADS
+        value: "2"
+      - key: YOUTUBE_TRANSCODE_TIMEOUT_SECONDS
+        value: "900"
+      - key: SOCIAL_MAX_FILE_MB
         value: "140"
-      - key: MAX_DURATION_SECONDS
+      - key: SOCIAL_MAX_DURATION_SECONDS
         value: "3600"
+      - key: SOCIAL_MAX_CONCURRENT_DOWNLOADS
+        value: "2"
+      - key: SOCIAL_TRANSCODE_TIMEOUT_SECONDS
+        value: "240"
       - key: FILE_TTL_SECONDS
         value: "1800"
-      - key: MAX_CONCURRENT_DOWNLOADS
-        value: "2"
       - key: RATE_LIMIT_COUNT
         value: "40"
       - key: RATE_LIMIT_WINDOW_SECONDS
         value: "300"
+      - key: INSPECT_MAX_CONCURRENT
+        value: "4"
       - key: YTDLP_AUTO_UPDATE
         value: "1"
       - key: BGUTIL_POT_PROVIDER_ENABLED
