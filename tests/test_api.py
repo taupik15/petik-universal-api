@@ -63,7 +63,7 @@ def test_health_endpoint_and_version():
     response = client.get("/health")
     assert response.status_code == 200
     assert response.json()["status"] == "healthy"
-    assert response.json()["version"] == "1.26.0"
+    assert response.json()["version"] == "1.27.0"
     assert "javascriptRuntime" in response.json()
     assert response.json()["youtubePoTokenProvider"] == "bgutil-http"
     assert isinstance(response.json()["youtubePoTokenProviderReady"], bool)
@@ -1104,7 +1104,7 @@ def test_instagram_public_fallback_uses_anonymous_graphql_session(monkeypatch):
 
 def test_health_reports_gallery_and_public_fallback_capabilities():
     body = client.get("/health").json()
-    assert body["version"] == "1.26.0"
+    assert body["version"] == "1.27.0"
     assert body["youtubeClientFallbacks"] in (
         ["tv_samsung", "visionos", "web", "web_embedded"],
         ["tv_samsung", "visionos", "web", "mweb", "web_embedded"],
@@ -1826,7 +1826,7 @@ def test_bgutil_provider_status_rejects_version_mismatch(monkeypatch):
 
 def test_health_exposes_v111_youtube_diagnostics_without_sensitive_fields():
     payload = client.get("/health").json()
-    assert payload["version"] == "1.26.0"
+    assert payload["version"] == "1.27.0"
     assert "youtubePoTokenTelemetryAvailable" in payload
     assert payload["youtubeForceIPv4"] is True
     assert payload["youtubeWpc"]["runtimeEnabled"] is False
@@ -3548,9 +3548,9 @@ def test_single_video_audio_download_extracts_track_when_ytdlp_returns_muxed_vid
 
 def test_health_reports_x_tiktok_reddit_and_pinterest_resolvers():
     body = client.get("/health").json()
-    assert body["version"] == "1.26.0"
+    assert body["version"] == "1.27.0"
     assert body["pinterestMediaResolver"] == "gallery-dl+yt-dlp+pin-resource+embedded-redux+pinimg-direct"
-    assert body["redditPublicMediaResolver"] == "gallery-dl+anonymous-page-html+shreddit-player+post-json+reddit-cdn"
+    assert body["redditPublicMediaResolver"] == "gallery-dl+anonymous-page-html+old-reddit-html-best-effort+shreddit-player+post-json-best-effort+reddit-cdn"
     assert body["redditPublicDiagnostics"]["lastOutcome"] in {"not-run", "page_received", "no_media"}
     assert body["tiktokVideoOnlyPreview"] is True
     assert body["singleVideoAudioExtraction"] is True
@@ -3616,3 +3616,160 @@ def test_pinterest_gallery_endpoint_uses_pin_media_resolver(monkeypatch, tmp_pat
     assert body["status"] == "ready"
     assert body["count"] == 1
     assert body["files"][0]["filename"].endswith(".jpg")
+
+
+def test_spotify_and_apple_music_links_are_recognised():
+    samples = {
+        "https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC": "spotify",
+        "https://spotify.link/example": "spotify",
+        "https://music.apple.com/us/album/example/123456789?i=987654321": "applemusic",
+        "https://apple.co/example": "applemusic",
+    }
+    for url, expected in samples.items():
+        assert api._normalise_and_validate(url)[1] == expected
+
+
+def test_spotify_short_link_resolves_only_to_first_party_spotify_hosts(monkeypatch):
+    calls = []
+
+    class FakeResponse:
+        def __init__(self, status_code, headers=None):
+            self.status_code = status_code
+            self.headers = headers or {}
+            self.text = ""
+        def raise_for_status(self):
+            return None
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+        def __enter__(self):
+            return self
+        def __exit__(self, *_args):
+            return False
+        def get(self, url):
+            calls.append(url)
+            if len(calls) == 1:
+                return FakeResponse(302, {"location": "https://open.spotify.com/track/abc123"})
+            return FakeResponse(200)
+
+    monkeypatch.setattr(api.httpx, "Client", FakeClient)
+    assert api._resolve_spotify_url("https://spotify.link/shortcode") == "https://open.spotify.com/track/abc123"
+    assert len(calls) == 2
+
+
+def test_spotify_oembed_metadata_is_preview_only(monkeypatch):
+    class FakeResponse:
+        def raise_for_status(self):
+            return None
+        def json(self):
+            return {
+                "title": "Example Song",
+                "thumbnail_url": "https://i.scdn.co/image/example",
+                "html": '<iframe src="https://open.spotify.com/embed/track/abc123"></iframe>',
+            }
+
+    monkeypatch.setattr(api.httpx, "get", lambda *_args, **_kwargs: FakeResponse())
+    result = api._inspect_payload("https://open.spotify.com/track/abc123", "spotify")
+    assert result["success"] is True
+    assert result["title"] == "Example Song"
+    assert result["thumbnail"].startswith("https://i.scdn.co/")
+    assert result["embedUrl"] == "https://open.spotify.com/embed/track/abc123"
+    assert result["downloadUnavailable"] is True
+    assert result["audioOptions"] == []
+
+
+def test_apple_music_metadata_and_official_preview_are_read_without_full_track_download(monkeypatch):
+    monkeypatch.setattr(api, "_fetch_apple_music_page", lambda url: (
+        url,
+        '<meta property="og:title" content="Example Album"><meta property="og:image" content="https://is1-ssl.mzstatic.com/image.jpg">',
+    ))
+    monkeypatch.setattr(api, "_apple_music_lookup", lambda _url: {
+        "kind": "song", "trackName": "Example Song", "artistName": "Example Artist",
+        "artworkUrl600": "https://is1-ssl.mzstatic.com/artwork.jpg",
+        "previewUrl": "https://audio-ssl.itunes.apple.com/example-preview.m4a",
+    })
+    result = api._inspect_payload(
+        "https://music.apple.com/us/album/example/123456789?i=987654321", "applemusic"
+    )
+    assert result["title"] == "Example Song"
+    assert result["author"] == "Example Artist"
+    assert result["directUrls"]["audio"].startswith("https://audio-ssl.itunes.apple.com/")
+    assert result["downloadUnavailable"] is True
+    assert result["audioOptions"] == []
+
+
+def test_music_catalog_routes_do_not_offer_full_track_download(monkeypatch):
+    no_rate_limit(monkeypatch)
+    for url in (
+        "https://open.spotify.com/track/abc123",
+        "https://music.apple.com/us/album/example/123456789?i=987654321",
+    ):
+        response = client.post("/api/download", json={"url": url, "mode": "audio"})
+        assert response.status_code == 400
+        assert "file penuh" in response.json()["error"]["context"]["message"]
+
+
+def test_file_endpoint_always_emits_attachment_disposition(tmp_path):
+    file_path = tmp_path / "foto-pin.jpg"
+    file_path.write_bytes(b"\xff\xd8\xfffixture")
+    api.active_files["attachment-test-token"] = (file_path, "foto-pin.jpg", api.time.time() + 120)
+    response = client.get("/api/file/attachment-test-token")
+    assert response.status_code == 200
+    assert response.headers["content-disposition"].startswith("attachment;")
+    assert "filename*=UTF-8''foto-pin.jpg" in response.headers["content-disposition"]
+    assert response.headers["content-type"].startswith("image/jpeg")
+    api.active_files.pop("attachment-test-token", None)
+
+
+def test_reddit_json_media_parser_keeps_real_gallery_photos_with_video_but_not_video_thumbnail():
+    post = {
+        "secure_media": {"reddit_video": {"fallback_url": "https://v.redd.it/abc/DASH_720.mp4?source=fallback"}},
+        "preview": {"images": [{"source": {"url": "https://preview.redd.it/video-thumb.jpg"}}]},
+        "gallery_data": {"items": [{"media_id": "photo1"}]},
+        "media_metadata": {"photo1": {"s": {"u": "https://i.redd.it/actual-photo.jpg"}}},
+    }
+    items = api._reddit_json_media_items_from_data(post)
+    assert [item["type"] for item in items] == ["video", "photo"]
+    assert items[1]["url"] == "https://i.redd.it/actual-photo.jpg"
+
+
+def test_health_reports_music_catalog_metadata_support():
+    body = client.get("/health").json()
+    assert "spotify" in body["services"]
+    assert "applemusic" in body["services"]
+    assert body["musicLinkMetadata"]["spotify"].startswith("official-oembed")
+
+
+
+def test_reddit_public_page_tries_old_reddit_html_after_main_host_block(monkeypatch):
+    calls = []
+
+    class Response:
+        def __init__(self, status_code, text="", headers=None):
+            self.status_code = status_code
+            self.text = text
+            self.headers = headers or {"content-type": "text/html"}
+
+    class FakeClient:
+        def __init__(self, **_kwargs):
+            pass
+        def get(self, target):
+            calls.append(target)
+            if "www.reddit.com" in target:
+                return Response(403)
+            return Response(200, '<meta property="og:video" content="https://v.redd.it/example/DASH_720.mp4">')
+        def close(self):
+            pass
+
+    monkeypatch.setattr(api, "HAS_CURL_CFFI", False)
+    monkeypatch.setattr(api.httpx, "Client", FakeClient)
+    final_url, html = api._reddit_public_page("https://www.reddit.com/r/videos/comments/abc/title/")
+    assert "old.reddit.com" in final_url
+    assert "og:video" in html
+    assert len(calls) == 2
+
+
+def test_health_describes_reddit_anonymous_limits_without_auth_bypass():
+    body = client.get("/health").json()
+    assert "no login/cookie bypass" in body["redditAnonymousAccessPolicy"]
