@@ -1143,10 +1143,10 @@ def test_instagram_public_fallback_uses_anonymous_graphql_session(monkeypatch):
 
 def test_health_reports_gallery_and_public_fallback_capabilities():
     body = client.get("/health").json()
-    assert body["version"] == "1.30.0"
+    assert body["version"] == "1.31.0"
     assert body["youtubeClientFallbacks"] in (
-        ["tv_samsung", "visionos", "web", "web_embedded"],
-        ["tv_samsung", "visionos", "web", "mweb", "web_embedded"],
+        ["tv_samsung", "web_safari"],
+        ["mweb", "web_safari", "tv_samsung"],
     )
     assert body["youtubeRateControl"]["cooldownSeconds"] >= 30
     assert "youtubeDiagnostics" in body
@@ -1632,10 +1632,10 @@ def test_youtube_retry_policy_is_scoped_to_youtube_only():
 def test_youtube_fallback_clients_are_selected_from_provider_state(monkeypatch):
     ready = api._youtube_client_candidates(True)
     unavailable = api._youtube_client_candidates(False)
-    assert ready == ["tv_samsung", "visionos", "web", "mweb", "web_embedded"]
-    assert unavailable == ["tv_samsung", "visionos", "web", "web_embedded"]
+    assert ready == ["mweb", "web_safari", "tv_samsung"]
+    assert unavailable == ["tv_samsung", "web_safari"]
     monkeypatch.setenv("YOUTUBE_EXTRA_CLIENTS", "tv_samsung,visionos,android_vr,unknown")
-    assert api._youtube_client_candidates(False) == ["tv_samsung", "visionos", "web", "web_embedded"]
+    assert api._youtube_client_candidates(False) == ["tv_samsung", "web_safari", "visionos"]
 
 
 def test_youtube_uses_explicit_current_clients_to_control_fallback(monkeypatch):
@@ -1719,7 +1719,7 @@ def test_extract_info_tries_explicit_clients_sequentially_after_bot_check(monkey
         def extract_info(self, url, download=False):
             client = self.options.get("extractor_args", {}).get("youtube", {}).get("player_client", ["tv_samsung"])[0]
             calls.append(client)
-            if client == "tv_samsung":
+            if client == "mweb":
                 raise RuntimeError("Sign in to confirm you're not a bot")
             return {"id": "demo", "title": "Demo", "formats": [
                 {"format_id": "18", "url": "https://media.example/demo.mp4", "ext": "mp4", "vcodec": "avc1", "acodec": "mp4a"}
@@ -1727,8 +1727,8 @@ def test_extract_info_tries_explicit_clients_sequentially_after_bot_check(monkey
 
     monkeypatch.setattr(api, "YoutubeDL", FakeYDL)
     info = api._extract_info("https://youtu.be/abcdefghijk")
-    assert calls == ["tv_samsung", "visionos"]
-    assert info["_petik_youtube_client"] == "visionos"
+    assert calls == ["mweb", "web_safari"]
+    assert info["_petik_youtube_client"] == "web_safari"
     assert api.YOUTUBE_DIAGNOSTICS["lastOutcome"] == "success"
 
 
@@ -1749,7 +1749,7 @@ def test_extract_info_retries_when_client_returns_only_drm_or_sabr_formats(monke
         def extract_info(self, url, download=False):
             client = self.options.get("extractor_args", {}).get("youtube", {}).get("player_client", ["tv_samsung"])[0]
             calls.append(client)
-            if client == "tv_samsung":
+            if client == "mweb":
                 return {"id": "demo", "title": "Demo", "formats": [
                     {"format_id": "sabr", "url": "https://media.example/sabr", "protocol": "sabr"},
                     {"format_id": "drm", "url": "https://media.example/drm", "has_drm": True},
@@ -1760,8 +1760,8 @@ def test_extract_info_retries_when_client_returns_only_drm_or_sabr_formats(monke
 
     monkeypatch.setattr(api, "YoutubeDL", FakeYDL)
     info = api._extract_info("https://youtu.be/formatfallback123")
-    assert calls == ["tv_samsung", "visionos"]
-    assert info["_petik_youtube_client"] == "visionos"
+    assert calls == ["mweb", "web_safari"]
+    assert info["_petik_youtube_client"] == "web_safari"
 
 
 def test_download_media_retries_youtube_with_next_client(monkeypatch, tmp_path):
@@ -1783,7 +1783,7 @@ def test_download_media_retries_youtube_with_next_client(monkeypatch, tmp_path):
         def extract_info(self, url, download=False):
             client = self.options.get("extractor_args", {}).get("youtube", {}).get("player_client", ["tv_samsung"])[0]
             calls.append(client)
-            if client == "tv_samsung":
+            if client == "mweb":
                 raise RuntimeError("Sign in to confirm you're not a bot")
             output = Path(self.options["outtmpl"].replace("%(id)s.%(ext)s", "demo.mp4"))
             output.write_bytes(b"demo-video")
@@ -1791,7 +1791,7 @@ def test_download_media_retries_youtube_with_next_client(monkeypatch, tmp_path):
 
     monkeypatch.setattr(api, "YoutubeDL", FakeYDL)
     path, filename, info = api._download_media("https://youtu.be/zyxwvutsrqp", "video", "max")
-    assert calls == ["tv_samsung", "visionos"]
+    assert calls == ["mweb", "web_safari"]
     assert option_snapshots and all(item == {
         "retries": 0, "extractor_retries": 0, "fragment_retries": 0,
         "file_access_retries": 0, "concurrent_fragment_downloads": 1,
@@ -2041,7 +2041,7 @@ def test_extract_info_does_not_repeat_redundant_safari_hls_strategy(monkeypatch)
         def extract_info(self, url, download=False):
             client = self.options.get("extractor_args", {}).get("youtube", {}).get("player_client", ["tv_samsung"])[0]
             calls.append(client)
-            if client == "tv_samsung":
+            if client == "mweb":
                 raise RuntimeError("Sign in to confirm you're not a bot")
             return {"id": "demo", "title": "Demo", "formats": [
                 {"format_id": "18", "url": "https://media.example/demo.mp4", "ext": "mp4",
@@ -2050,8 +2050,8 @@ def test_extract_info_does_not_repeat_redundant_safari_hls_strategy(monkeypatch)
 
     monkeypatch.setattr(api, "YoutubeDL", FakeYDL)
     info = api._extract_info("https://youtu.be/hlsfallback123")
-    assert calls == ["tv_samsung", "visionos"]
-    assert info["_petik_youtube_client"] == "visionos"
+    assert calls == ["mweb", "web_safari"]
+    assert info["_petik_youtube_client"] == "web_safari"
     assert "web_safari_hls" not in api._youtube_diagnostics_snapshot()["attemptedClients"]
 
 
@@ -2164,7 +2164,7 @@ def test_android_vr_client_does_not_attach_bgutil_provider(monkeypatch):
     assert "youtubepot-bgutilhttp" not in options["extractor_args"]
 
 
-def test_youtube_attempt_facade_serializes_youtube_calls(monkeypatch):
+def test_youtube_attempt_facade_serializes_inspections_only(monkeypatch):
     import threading
     called = []
     def fake_impl(url):
@@ -2263,7 +2263,7 @@ def test_wpc_ready_enables_mweb_even_without_bgutil(monkeypatch):
     monkeypatch.setenv("YOUTUBE_POT_PROVIDER_MODE", "wpc")
     monkeypatch.setattr(api, "_wpc_status", lambda: {"runtimeEnabled": True})
     clients = api._youtube_client_candidates(False, wpc_ready=True)
-    assert clients == ["tv_samsung", "visionos", "web", "mweb", "web_embedded"]
+    assert clients == ["mweb", "web_safari", "tv_samsung"]
 
 
 def test_error_events_are_correlation_tagged_and_do_not_store_raw_message():
@@ -3632,7 +3632,7 @@ def test_single_video_audio_download_extracts_track_when_ytdlp_returns_muxed_vid
 
 def test_health_reports_x_tiktok_reddit_and_pinterest_resolvers():
     body = client.get("/health").json()
-    assert body["version"] == "1.30.0"
+    assert body["version"] == "1.31.0"
     assert body["pinterestMediaResolver"] == "gallery-dl+yt-dlp+pin-resource+embedded-redux+pinimg-direct"
     assert body["redditPublicMediaResolver"] == "gallery-dl+anonymous-page-html+old-reddit-html-best-effort+shreddit-player+post-json-best-effort+reddit-cdn"
     assert body["redditPublicDiagnostics"]["lastOutcome"] in {"not-run", "page_received", "no_media"}
