@@ -63,7 +63,11 @@ def test_health_endpoint_and_version():
     response = client.get("/health")
     assert response.status_code == 200
     assert response.json()["status"] == "healthy"
-    assert response.json()["version"] == "1.28.0"
+    assert response.json()["version"] == "1.29.0"
+    limits = response.json()["downloadLimits"]
+    assert limits["maxFileMB"] == api.MAX_FILE_MB
+    assert limits["maxDurationSeconds"] == api.MAX_DURATION_SECONDS
+    assert limits["maxConcurrentDownloads"] == api.MAX_CONCURRENT
     assert "javascriptRuntime" in response.json()
     assert response.json()["youtubePoTokenProvider"] == "bgutil-http"
     assert isinstance(response.json()["youtubePoTokenProviderReady"], bool)
@@ -172,6 +176,30 @@ def test_inspect_exposes_progressive_video_preview_url(monkeypatch):
     response = client.post("/api/inspect", json={"url": "https://vimeo.com/123456"})
     assert response.status_code == 200
     assert response.json()["previewUrl"] == "https://cdn.example/progressive-720.mp4"
+    assert response.json()["previewDirectUrl"] == "https://cdn.example/progressive-720.mp4"
+
+
+def test_preview_direct_url_is_disabled_when_server_auth_headers_are_required():
+    info = {
+        "formats": [{"url": "https://cdn.example/video.mp4", "ext": "mp4", "vcodec": "h264", "acodec": "aac"}],
+        "http_headers": {"Referer": "https://www.example.com/", "User-Agent": "server-agent"},
+    }
+    assert api._preview_direct_url(info, "instagram") is None
+
+
+def test_youtube_preview_stays_on_range_proxy_even_with_public_progressive_url():
+    info = {
+        "formats": [{"url": "https://cdn.example/video.mp4", "ext": "mp4", "vcodec": "h264", "acodec": "aac"}],
+    }
+    assert api._preview_direct_url(info, "youtube") is None
+
+
+def test_social_preview_can_use_public_cdn_directly_when_no_auth_headers_are_needed():
+    info = {
+        "formats": [{"url": "https://cdn.example/video.mp4", "ext": "mp4", "vcodec": "h264", "acodec": "aac"}],
+        "http_headers": {"User-Agent": "yt-dlp"},
+    }
+    assert api._preview_direct_url(info, "instagram") == "https://cdn.example/video.mp4"
 
 
 def test_inspect_supports_direct_social_video_url_without_formats(monkeypatch):
@@ -1115,7 +1143,7 @@ def test_instagram_public_fallback_uses_anonymous_graphql_session(monkeypatch):
 
 def test_health_reports_gallery_and_public_fallback_capabilities():
     body = client.get("/health").json()
-    assert body["version"] == "1.28.0"
+    assert body["version"] == "1.29.0"
     assert body["youtubeClientFallbacks"] in (
         ["tv_samsung", "visionos", "web", "web_embedded"],
         ["tv_samsung", "visionos", "web", "mweb", "web_embedded"],
@@ -1837,7 +1865,7 @@ def test_bgutil_provider_status_rejects_version_mismatch(monkeypatch):
 
 def test_health_exposes_v111_youtube_diagnostics_without_sensitive_fields():
     payload = client.get("/health").json()
-    assert payload["version"] == "1.28.0"
+    assert payload["version"] == "1.29.0"
     assert "youtubePoTokenTelemetryAvailable" in payload
     assert payload["youtubeForceIPv4"] is True
     assert payload["youtubeWpc"]["runtimeEnabled"] is False
@@ -2748,6 +2776,51 @@ def test_inspect_returns_400_on_wrong_server_role(monkeypatch):
     assert "YouTube" in response.json()["error"]["context"]["message"]
 
 
+def test_role_limits_keep_youtube_and_social_separate():
+    youtube = api._role_limits("youtube", {})
+    social = api._role_limits("social", {})
+    assert youtube["max_file_mb"] == 512
+    assert youtube["max_duration_seconds"] == 7200
+    assert youtube["max_concurrent_downloads"] == 1
+    assert youtube["transcode_timeout_seconds"] == 900
+    assert social["max_file_mb"] == 140
+    assert social["max_duration_seconds"] == 3600
+    assert social["max_concurrent_downloads"] == 2
+    assert social["transcode_timeout_seconds"] == 240
+
+
+def test_role_specific_limits_override_legacy_shared_env():
+    env = {
+        "MAX_FILE_MB": "140",
+        "MAX_DURATION_SECONDS": "3600",
+        "YOUTUBE_MAX_FILE_MB": "512",
+        "YOUTUBE_MAX_DURATION_SECONDS": "7200",
+        "SOCIAL_MAX_FILE_MB": "140",
+        "SOCIAL_MAX_DURATION_SECONDS": "3600",
+    }
+    youtube = api._role_limits("youtube", env)
+    social = api._role_limits("social", env)
+    assert (youtube["max_file_mb"], youtube["max_duration_seconds"]) == (512, 7200)
+    assert (social["max_file_mb"], social["max_duration_seconds"]) == (140, 3600)
+
+
+def test_role_limits_are_bounded_and_invalid_values_fall_back():
+    limits = api._role_limits("youtube", {
+        "YOUTUBE_MAX_FILE_MB": "999999",
+        "YOUTUBE_MAX_DURATION_SECONDS": "n/a",
+        "YOUTUBE_MAX_CONCURRENT_DOWNLOADS": "0",
+    })
+    assert limits["max_file_mb"] == 8192
+    assert limits["max_duration_seconds"] == 7200
+    assert limits["max_concurrent_downloads"] == 1
+
+
+def test_legacy_all_role_still_uses_legacy_shared_limits():
+    limits = api._role_limits("all", {"MAX_FILE_MB": "200", "MAX_DURATION_SECONDS": "5400"})
+    assert limits["max_file_mb"] == 200
+    assert limits["max_duration_seconds"] == 5400
+
+
 def test_service_role_from_env(monkeypatch):
     monkeypatch.delenv("PETIK_ROLE", raising=False)
     monkeypatch.delenv("RENDER_SERVICE_NAME", raising=False)
@@ -3559,7 +3632,7 @@ def test_single_video_audio_download_extracts_track_when_ytdlp_returns_muxed_vid
 
 def test_health_reports_x_tiktok_reddit_and_pinterest_resolvers():
     body = client.get("/health").json()
-    assert body["version"] == "1.28.0"
+    assert body["version"] == "1.29.0"
     assert body["pinterestMediaResolver"] == "gallery-dl+yt-dlp+pin-resource+embedded-redux+pinimg-direct"
     assert body["redditPublicMediaResolver"] == "gallery-dl+anonymous-page-html+old-reddit-html-best-effort+shreddit-player+post-json-best-effort+reddit-cdn"
     assert body["redditPublicDiagnostics"]["lastOutcome"] in {"not-run", "page_received", "no_media"}
