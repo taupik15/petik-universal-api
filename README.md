@@ -1,23 +1,27 @@
-# Petik Universal API v1.25.0
+# Petik Universal API v1.26.0
 
-> **v1.25.0:** memperbaiki ekstraksi foto/video Pinterest, fallback publik Reddit tanpa cookie, preview video-only TikTok, dan alur Audio video tunggal X/Pinterest. Fitur Carousel, audio extraction, dan split service YouTube/sosial tetap dipertahankan.
+> **v1.26.0:** menambahkan resolver foto Pinterest berbasis PinResource dan embedded Redux state, parser Reddit Shreddit player + post JSON, serta diagnostik akses Reddit 403/429/challenge. Fitur Pinterest Audio, X Audio, Carousel, pengaturan format/kualitas, dan pemisahan service YouTube/sosial dipertahankan.
+
+Petik adalah backend berbasis FastAPI, yt-dlp, gallery-dl, FFmpeg, HTTPX, dan curl-cffi. Pinterest mencoba metadata PinResource publik, Redux state halaman, gallery-dl, dan URL CDN pinimg yang divalidasi. Reddit mencoba gallery-dl, HTML publik, atribut Shreddit player, dan JSON posting publik tanpa kredensial pengguna. Resolver Reddit tidak dapat menjamin akses jika IP server ditolak atau Reddit mewajibkan challenge yang tidak dapat diselesaikan oleh server.
+
 
 Petik adalah backend berbasis FastAPI, yt-dlp, gallery-dl, FFmpeg, HTTPX, dan curl-cffi. Extractor tetap spesifik untuk setiap platform; hasilnya dinormalisasi ke tipe foto, video, atau audio. Audio dari video diekstrak melalui FFmpeg bila extractor mengembalikan berkas video muxed. Foto Pinterest diunduh langsung dari CDN pinimg yang divalidasi; video tetap diproses melalui halaman Pin/yt-dlp. Reddit mencoba gallery-dl dan fallback HTML publik tanpa cookie. Tidak ada login atau cookie pengguna yang diwajibkan.
 
-## Deployment v1.25.0
+## Deployment v1.26.0
 
-- Unggah isi ZIP API v1.25.0 ke repository `taupik15/petik-universal-api` pada branch yang dipakai kedua service Render.
+- Unggah isi ZIP API v1.26.0 ke repository `taupik15/petik-universal-api` pada branch yang dipakai kedua service Render.
 - Pertahankan service YouTube dengan `PETIK_ROLE=youtube` dan service sosial dengan `PETIK_ROLE=social`.
 - URL website tetap: YouTube `https://petik-universal-api-i3u5.onrender.com`; platform sosial lainnya `https://petik-universal-api-masx.onrender.com`.
-- Verifikasi `/health` pada kedua service: versi `1.25.0`, role sesuai service, `ffmpegAvailable=true`, dan fitur resolver sosial tersedia pada service social.
+- Verifikasi `/health` pada kedua service: versi `1.26.0`, role sesuai service, `ffmpegAvailable=true`, dan fitur resolver sosial tersedia pada service social.
 - Jangan menyalin `.env`, token, cookie, atau kredensial ke repository. Tidak ada deployment yang dilakukan oleh pembuatan paket ini.
 
-## Fitur dan batas penting v1.25.0
+## Fitur dan batas penting v1.26.0
 
 - **X:** mode Audio video tunggal menggunakan endpoint `/api/download` yang mengekstrak trek audio; jalur Carousel tetap untuk media jamak.
 - **TikTok:** preview dapat memakai stream video-only, karena beberapa format publik memisahkan trek audio dan video. Preview bisa senyap bila URL preview memang hanya video; file unduhan video tetap menggabungkan audio jika sumber menyediakannya.
-- **Pinterest:** resolver mengklasifikasikan Pin sebagai foto atau video dari metadata typed. Foto menggunakan CDN `i.pinimg.com` yang divalidasi, sedangkan video memakai URL halaman Pin melalui yt-dlp. Audio dari video diproses melalui ekstraksi trek audio.
-- **Reddit:** setelah gallery-dl gagal, API mencoba membaca halaman publik tanpa cookie dan mencari URL media Reddit yang aman. Jika Reddit meminta autentikasi atau memblokir IP server, fallback tidak dapat menjamin unduhan; Petik tidak meminta kredensial pengguna.
+- **Pinterest:** resolver mencoba `PinResource/get` untuk ID Pin numerik, mengambil rendisi gambar dengan area terbesar (mendahulukan `orig` saat setara), dan membaca `__PWS_INITIAL_PROPS__` bila endpoint resource tidak tersedia. URL gambar hanya diterima dari domain CDN pinimg yang divalidasi. Bila metadata Pin membuktikan adanya video, poster tidak ditampilkan sebagai foto. Video tetap diunduh melalui URL halaman Pin dengan yt-dlp.
+- **Reddit:** setelah gallery-dl gagal, API membaca metadata Open Graph, atribut `shreddit-player`, blok JSON tersemat, lalu endpoint JSON posting sebagai fallback terpisah. Parser mendukung URL MP4/DASH/HLS `v.redd.it`, foto `i.redd.it`, dan galeri `media_metadata`. Diagnostik `/health` hanya menyimpan status HTTP, tahap, content-type, dan kelas challenge; tidak menyimpan URL, cookie, atau token.
+- **Batas Reddit:** Reddit dapat mengembalikan HTTP 403, 429, CAPTCHA, atau JavaScript challenge untuk IP server. Parser yang ditingkatkan tidak menghilangkan pembatasan jaringan upstream; beberapa posting tetap tidak dapat diekstrak secara anonim. Petik tidak meminta password atau cookie pengguna.
 - **Retry dan cache:** request website memakai `cache: no-store` dan retry terbatas untuk kegagalan sementara; tidak melakukan retry pada pembatalan pengguna.
 - **Keamanan media:** URL CDN divalidasi, redirect diperiksa per-hop, ukuran berkas dibatasi, dan file sementara dibersihkan.
 
