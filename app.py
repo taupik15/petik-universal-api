@@ -41,7 +41,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from yt_dlp import YoutubeDL
 
-APP_VERSION = "1.29.0"
+APP_VERSION = "1.30.0"
 MAX_GALLERY_ITEMS = max(1, min(30, int(os.getenv("MAX_GALLERY_ITEMS", "20"))))
 MAX_GALLERY_SOURCE_ITEMS = MAX_GALLERY_ITEMS * 2  # Mixed carousels can contain video entries between photos.
 MAX_GALLERY_FILE_BYTES = int(os.getenv("MAX_GALLERY_FILE_MB", "20")) * 1024 * 1024
@@ -104,7 +104,7 @@ def _role_limits(role: str, environ: dict[str, str] | None = None) -> dict[str, 
         return {
             "max_file_mb": _read_env_int(env, "YOUTUBE_MAX_FILE_MB", 512, 1, 8192),
             "max_duration_seconds": _read_env_int(env, "YOUTUBE_MAX_DURATION_SECONDS", 7200, 60, 43200),
-            "max_concurrent_downloads": _read_env_int(env, "YOUTUBE_MAX_CONCURRENT_DOWNLOADS", 1, 1, 4),
+            "max_concurrent_downloads": _read_env_int(env, "YOUTUBE_MAX_CONCURRENT_DOWNLOADS", 2, 1, 4),
             "transcode_timeout_seconds": _read_env_int(env, "YOUTUBE_TRANSCODE_TIMEOUT_SECONDS", 900, 60, 3600),
         }
     if role == "social":
@@ -170,6 +170,9 @@ app.add_middleware(
 )
 
 download_slots = threading.BoundedSemaphore(MAX_CONCURRENT)
+# Link inspection uses an independent pool so metadata checks cannot consume download slots.
+INSPECT_MAX_CONCURRENT = max(1, min(8, int(os.getenv("INSPECT_MAX_CONCURRENT", "4"))))
+inspect_slots = threading.BoundedSemaphore(INSPECT_MAX_CONCURRENT)
 # Preview punya jatah sendiri: Safari/iOS mengirim banyak request Range paralel
 # untuk satu video. Kalau berbagi slot (1) dan limit (20/5 menit) dengan unduhan,
 # preview langsung kena 429 dan video tidak bisa diputar.
@@ -5143,12 +5146,19 @@ def _extract_error(exc: Exception, platform: str):
     return _error(code, message, status_code, platform, response_headers)
 
 
-def _acquire(request: Request):
+def _acquire(request: Request, slots=None, busy_message: str | None = None):
+    """Acquire an operation-specific slot after applying the shared request rate limit."""
     _cleanup_expired()
     if _rate_limited(_client_key(request)):
         return _error("error.api.rate.limit", "Terlalu banyak permintaan. Tunggu sebentar, lalu coba lagi.", 429)
-    if not download_slots.acquire(blocking=False):
-        return _error("error.api.rate.limit", "Server sedang memproses unduhan lain. Coba lagi sebentar.", 429)
+    semaphore = slots or download_slots
+    if not semaphore.acquire(blocking=False):
+        return _error(
+            "error.api.rate.limit",
+            busy_message or "Server sedang memproses unduhan lain. Coba lagi sebentar.",
+            429,
+            headers={"Retry-After": "5"},
+        )
     return None
 
 
@@ -5349,6 +5359,14 @@ def health():
             "maxConcurrentDownloads": MAX_CONCURRENT,
             "transcodeTimeoutSeconds": TRANSCODE_TIMEOUT_SECONDS,
             "scope": "youtube-only" if SERVICE_ROLE == "youtube" else "social-only" if SERVICE_ROLE == "social" else "all-services",
+        },
+        "requestCapacity": {
+            "downloadSlots": MAX_CONCURRENT,
+            "downloadSlotsAvailable": max(0, int(getattr(download_slots, "_value", MAX_CONCURRENT))),
+            "inspectSlots": INSPECT_MAX_CONCURRENT,
+            "inspectSlotsAvailable": max(0, int(getattr(inspect_slots, "_value", INSPECT_MAX_CONCURRENT))),
+            "previewSlots": PREVIEW_MAX_CONCURRENT,
+            "note": "Inspeksi metadata memakai slot terpisah dan tidak mengurangi kapasitas unduhan.",
         },
         "engine": "yt-dlp+gallery-dl+ffmpeg+pot-providers",
         "ffmpegAvailable": bool(shutil.which("ffmpeg")),
@@ -5593,7 +5611,7 @@ def youtube_network_diagnostics(request: Request):
 
 @app.post("/api/inspect")
 def inspect_media(payload: dict, request: Request):
-    limited = _acquire(request)
+    limited = _acquire(request, slots=inspect_slots, busy_message="Server sedang memeriksa tautan lain. Coba lagi sebentar.")
     if limited:
         return limited
     try:
@@ -5606,7 +5624,7 @@ def inspect_media(payload: dict, request: Request):
         except Exception as exc:
             return _extract_error(exc, platform)
     finally:
-        download_slots.release()
+        inspect_slots.release()
 
 
 @app.post("/api/gallery/download")
