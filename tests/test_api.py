@@ -61,7 +61,7 @@ def test_health_endpoint_and_version():
     response = client.get("/health")
     assert response.status_code == 200
     assert response.json()["status"] == "healthy"
-    assert response.json()["version"] == "1.24.1"
+    assert response.json()["version"] == "1.25.0"
     assert "javascriptRuntime" in response.json()
     assert response.json()["youtubePoTokenProvider"] == "bgutil-http"
     assert isinstance(response.json()["youtubePoTokenProviderReady"], bool)
@@ -1102,7 +1102,7 @@ def test_instagram_public_fallback_uses_anonymous_graphql_session(monkeypatch):
 
 def test_health_reports_gallery_and_public_fallback_capabilities():
     body = client.get("/health").json()
-    assert body["version"] == "1.24.1"
+    assert body["version"] == "1.25.0"
     assert body["youtubeClientFallbacks"] in (
         ["tv_samsung", "visionos", "web", "web_embedded"],
         ["tv_samsung", "visionos", "web", "mweb", "web_embedded"],
@@ -1824,7 +1824,7 @@ def test_bgutil_provider_status_rejects_version_mismatch(monkeypatch):
 
 def test_health_exposes_v111_youtube_diagnostics_without_sensitive_fields():
     payload = client.get("/health").json()
-    assert payload["version"] == "1.24.1"
+    assert payload["version"] == "1.25.0"
     assert "youtubePoTokenTelemetryAvailable" in payload
     assert payload["youtubeForceIPv4"] is True
     assert payload["youtubeWpc"]["runtimeEnabled"] is False
@@ -3287,3 +3287,185 @@ def test_ytdlp_primary_video_item_uses_post_page_for_muxed_download(monkeypatch)
     assert item["url"] == "https://cdn.example/preview.mp4"
     assert item["downloadMethod"] == "yt-dlp"
     assert item["downloadUrl"] == "https://www.instagram.com/p/ABC123/"
+
+
+def test_pinterest_single_photo_is_classified_as_photo_without_video_options(monkeypatch):
+    monkeypatch.setattr(api, "_gallery_list_media", lambda _url, _platform: [])
+    monkeypatch.setattr(api, "_extract_info", lambda _url: {
+        "id": "pin-photo", "title": "Pinterest photo", "ext": "jpg",
+        "url": "https://i.pinimg.com/originals/aa/bb/photo.jpg",
+        "thumbnail": "https://i.pinimg.com/736x/aa/bb/photo.jpg",
+    })
+    body = api._inspect_payload("https://www.pinterest.com/pin/123456/", "pinterest")
+    assert body["mediaCounts"] == {"total": 1, "photos": 1, "videos": 0, "audios": 0}
+    assert body["mediaItems"][0]["type"] == "photo"
+    assert body["videoOptions"] == []
+
+
+def test_pinterest_multi_item_gallery_is_preserved_when_primary_metadata_has_video(monkeypatch):
+    gallery_items = [
+        {"id": 1, "sourceIndex": 1, "type": "photo", "url": "https://i.pinimg.com/originals/a/b/1.jpg", "extension": "jpg"},
+        {"id": 2, "sourceIndex": 2, "type": "video", "url": "https://v.pinimg.com/videos/mc/clip.mp4", "extension": "mp4"},
+    ]
+    monkeypatch.setattr(api, "_gallery_list_media", lambda _url, _platform: [dict(item) for item in gallery_items])
+    result = api._pinterest_media_items("https://www.pinterest.com/pin/123456/", {
+        "webpage_url": "https://www.pinterest.com/pin/123456/", "ext": "mp4",
+        "formats": [{"url": "https://v.pinimg.com/videos/mc/clip.mp4", "ext": "mp4", "vcodec": "avc1", "acodec": "aac"}],
+    })
+    assert [item["type"] for item in result] == ["photo", "video"]
+    assert result[1]["downloadUrl"] == "https://www.pinterest.com/pin/123456/"
+
+
+def test_pinterest_single_video_is_classified_as_video_and_exposes_audio_mode(monkeypatch):
+    monkeypatch.setattr(api, "_gallery_list_media", lambda _url, _platform: [])
+    monkeypatch.setattr(api, "_extract_info", lambda url: {
+        "id": "pin-video", "title": "Pinterest video", "webpage_url": url, "ext": "mp4",
+        "formats": [{"url": "https://v.pinimg.com/videos/mc/pin-video.mp4", "ext": "mp4",
+                      "vcodec": "avc1", "acodec": "none", "height": 720}],
+        "thumbnail": "https://i.pinimg.com/736x/aa/bb/thumb.jpg", "duration": 12,
+    })
+    body = api._inspect_payload("https://www.pinterest.com/pin/123456/", "pinterest")
+    assert body["mediaCounts"]["videos"] == 1
+    assert body["mediaItems"][0]["type"] == "video"
+    assert body["mediaItems"][0]["downloadMethod"] == "yt-dlp"
+    assert body["videoOptions"]
+    assert body["audioOptions"][0]["id"] == "extract"
+
+
+def test_reddit_public_html_fallback_extracts_direct_video_and_not_its_thumbnail():
+    html = '''<html><head>
+    <meta property="og:video" content="https://v.redd.it/example/DASH_720.mp4?source=fallback">
+    <meta property="og:image" content="https://preview.redd.it/example-thumb.jpg">
+    </head><body></body></html>'''
+    items = api._reddit_public_media_items_from_html(html, "https://www.reddit.com/r/videos/comments/abc/title/")
+    assert len(items) == 1
+    assert items[0]["type"] == "video"
+    assert items[0]["url"].startswith("https://v.redd.it/")
+
+
+def test_reddit_public_fallback_used_when_gallery_and_ytdlp_do_not_supply_media(monkeypatch):
+    monkeypatch.setattr(api, "_gallery_list_media", lambda _url, _platform: [])
+    monkeypatch.setattr(api, "_reddit_public_media_items", lambda _url: [{
+        "id": 1, "sourceIndex": 1, "type": "video", "kind": "video",
+        "url": "https://v.redd.it/example/DASH_720.mp4?source=fallback",
+        "directUrl": "https://v.redd.it/example/DASH_720.mp4?source=fallback",
+        "downloadMethod": "direct", "extension": "mp4", "label": "Video 1",
+    }])
+    items = api._gallery_media_for_post("https://www.reddit.com/r/videos/s/abc", "reddit", None)
+    assert len(items) == 1
+    assert items[0]["type"] == "video"
+
+
+def test_tiktok_preview_allows_a_video_only_stream_but_other_platforms_keep_guard():
+    info = {"formats": [{
+        "url": "https://cdn.example/video-only.mp4", "ext": "mp4", "height": 720,
+        "vcodec": "avc1", "acodec": "none", "protocol": "https",
+    }]}
+    assert api._preview_url(info, "tiktok") == "https://cdn.example/video-only.mp4"
+    assert api._preview_url(info, "vimeo") is None
+
+
+def test_single_video_audio_download_extracts_track_when_ytdlp_returns_muxed_video(monkeypatch, tmp_path):
+    monkeypatch.setattr(api, "TEMP_ROOT", tmp_path)
+    monkeypatch.setattr(api, "_yt_common_options", lambda _platform, _client=None: {})
+    captured = {"extract": 0}
+
+    class FakeYoutubeDL:
+        def __init__(self, options):
+            self.options = options
+        def __enter__(self):
+            return self
+        def __exit__(self, *_args):
+            return False
+        def extract_info(self, _url, download=True):
+            outtmpl = self.options["outtmpl"].replace("%(id)s", "x-video").replace("%(ext)s", "mp4")
+            Path(outtmpl).write_bytes(b"fake-muxed-video")
+            return {"id": "x-video", "title": "X video"}
+
+    def extract_audio(path):
+        captured["extract"] += 1
+        audio = path.with_name("x-video-audio.m4a")
+        audio.write_bytes(b"audio-stream")
+        path.unlink(missing_ok=True)
+        return audio
+
+    monkeypatch.setattr(api, "YoutubeDL", FakeYoutubeDL)
+    monkeypatch.setattr(api, "_extract_audio_from_video_file", extract_audio)
+    path, filename, _info = api._download_media_impl(
+        "https://x.com/user/status/123", "audio", "best", output_format="original", audio_quality="best"
+    )
+    assert captured["extract"] == 1
+    assert path.suffix == ".m4a"
+    assert path.read_bytes() == b"audio-stream"
+    assert filename.endswith(".m4a")
+
+
+def test_health_reports_x_tiktok_reddit_and_pinterest_resolvers():
+    body = client.get("/health").json()
+    assert body["version"] == "1.25.0"
+    assert body["pinterestMediaResolver"] == "gallery-dl+yt-dlp-typed-pinimg-direct"
+    assert body["redditPublicMediaResolver"] == "gallery-dl+anonymous-page-html+reddit-cdn"
+    assert body["tiktokVideoOnlyPreview"] is True
+    assert body["singleVideoAudioExtraction"] is True
+    assert body["carouselAudioMode"] is True
+
+
+def test_pinterest_single_photo_downloads_direct_from_pinimg(monkeypatch, tmp_path):
+    from contextlib import contextmanager
+
+    class FakeClient:
+        def __enter__(self):
+            return self
+        def __exit__(self, *_args):
+            return False
+
+    class FakeResponse:
+        is_success = True
+        status_code = 200
+        url = "https://i.pinimg.com/originals/aa/bb/photo.jpg"
+        headers = {"content-type": "image/jpeg"}
+        def iter_bytes(self):
+            return iter([b"\xff\xd8\xff\xe0fixture-jpeg-data"])
+
+    @contextmanager
+    def fake_stream(_client, _url, _validator):
+        yield FakeResponse()
+
+    monkeypatch.setattr(api, "TEMP_ROOT", tmp_path)
+    monkeypatch.setattr(api.httpx, "Client", lambda **_kwargs: FakeClient())
+    monkeypatch.setattr(api, "_safe_hosted_media_stream", fake_stream)
+    items = [{
+        "id": 1, "type": "photo", "url": "https://i.pinimg.com/originals/aa/bb/photo.jpg",
+        "extension": "jpg", "filename": "foto-001.jpg",
+    }]
+    folder, files, failures = api._download_pinterest_media_items(
+        "https://www.pinterest.com/pin/123456/", items, [1]
+    )
+    assert len(files) == 1
+    assert files[0].suffix == ".jpg"
+    assert files[0].read_bytes().startswith(b"\xff\xd8\xff")
+    assert failures == []
+    assert folder.exists()
+
+
+def test_pinterest_gallery_endpoint_uses_pin_media_resolver(monkeypatch, tmp_path):
+    no_rate_limit(monkeypatch)
+    monkeypatch.setattr(api, "TEMP_ROOT", tmp_path)
+    item = {"id": 1, "type": "photo", "url": "https://i.pinimg.com/originals/a/b/photo.jpg", "extension": "jpg"}
+    monkeypatch.setattr(api, "_extract_info", lambda _url: {"id": "photo", "ext": "jpg"})
+    monkeypatch.setattr(api, "_gallery_media_for_post", lambda _url, _platform, _info: [item])
+    folder = tmp_path / "pin-download"
+    folder.mkdir()
+    photo = folder / "foto-001.jpg"
+    photo.write_bytes(b"\xff\xd8\xffjpeg-fixture")
+    monkeypatch.setattr(api, "_download_pinterest_media_items", lambda _url, _items, _indices: (folder, [photo], []))
+    monkeypatch.setattr(api, "_apply_gallery_settings", lambda files, _payload: (files, []))
+    monkeypatch.setattr(api, "_store_file", lambda _path, _name: "pin-photo-token")
+    response = client.post("/api/gallery/download", json={
+        "url": "https://www.pinterest.com/pin/123456/", "indices": [1], "mode": "video", "zip": False,
+    })
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "ready"
+    assert body["count"] == 1
+    assert body["files"][0]["filename"].endswith(".jpg")
