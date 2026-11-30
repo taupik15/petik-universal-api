@@ -61,7 +61,7 @@ def test_health_endpoint_and_version():
     response = client.get("/health")
     assert response.status_code == 200
     assert response.json()["status"] == "healthy"
-    assert response.json()["version"] == "1.24.0"
+    assert response.json()["version"] == "1.24.1"
     assert "javascriptRuntime" in response.json()
     assert response.json()["youtubePoTokenProvider"] == "bgutil-http"
     assert isinstance(response.json()["youtubePoTokenProviderReady"], bool)
@@ -152,7 +152,7 @@ def test_inspect_returns_actual_format_choices(monkeypatch):
     assert body["previewUrl"] is None
     assert body["videoOptions"][0]["id"] == "max"
     assert {item["id"] for item in body["videoOptions"]} >= {"720", "1080", "360"}
-    assert body["audioOptions"] == []  # audio track milik video bukan lampiran audio terpisah
+    assert body["audioOptions"][0]["id"] == "extract"  # mode ekstraksi, bukan lampiran audio terpisah
 
 
 
@@ -449,6 +449,7 @@ def test_inspect_returns_photo_gallery_when_video_extractor_fails(monkeypatch):
     assert body["videoOptions"] == []
     assert body["audioOptions"] == []
     assert len(body["photoItems"]) == 2
+    assert body["mediaCounts"]["videos"] == 0
     assert body["galleryAvailable"] is True
 
 
@@ -465,6 +466,94 @@ def test_inspect_combines_video_and_photo_gallery(monkeypatch):
     body = response.json()
     assert body["videoOptions"] == []  # video ikut Carousel karena postingan berisi beberapa media
     assert len(body["photoItems"]) == 2
+
+
+def test_gallery_mode_video_skips_standalone_audio(tmp_path):
+    photo = tmp_path / "foto-001.jpg"
+    video = tmp_path / "video-001.mp4"
+    audio = tmp_path / "audio-001.m4a"
+    for path in (photo, video, audio):
+        path.write_bytes(b"sample")
+    files, failures = api._apply_gallery_mode([photo, video, audio], "video")
+    assert [path.name for path in files] == ["foto-001.jpg", "video-001.mp4"]
+    assert not audio.exists()
+    assert failures == []
+
+
+def test_gallery_mode_audio_skips_photos_and_extracts_video(monkeypatch, tmp_path):
+    photo = tmp_path / "foto-001.jpg"
+    video = tmp_path / "video-001.mp4"
+    audio = tmp_path / "audio-001.m4a"
+    for path in (photo, video, audio):
+        path.write_bytes(b"sample")
+    def fake_extract(path):
+        output = path.with_name(path.stem + "-audio.m4a")
+        output.write_bytes(b"audio")
+        path.unlink()
+        return output
+    monkeypatch.setattr(api, "_extract_audio_from_video_file", fake_extract)
+    files, failures = api._apply_gallery_mode([photo, video, audio], "audio")
+    assert [path.name for path in files] == ["video-001-audio.m4a", "audio-001.m4a"]
+    assert not photo.exists()
+    assert not video.exists()
+    assert failures == []
+
+
+def test_gallery_mode_audio_reports_video_without_audio(monkeypatch, tmp_path):
+    video = tmp_path / "video-001.mp4"
+    video.write_bytes(b"sample")
+    def fake_extract(path):
+        raise RuntimeError("Video ini tidak memiliki trek audio yang dapat diekstrak.")
+    monkeypatch.setattr(api, "_extract_audio_from_video_file", fake_extract)
+    files, failures = api._apply_gallery_mode([video], "audio")
+    assert files == []
+    assert failures and "tidak memiliki trek audio" in failures[0]["message"]
+
+
+def test_inspect_multiple_standalone_audio_items_exposes_audio_mode(monkeypatch):
+    no_rate_limit(monkeypatch)
+    monkeypatch.setattr(api, "_extract_info", lambda _url: {"id": "audio-list", "title": "Audio list"})
+    monkeypatch.setattr(api, "_gallery_media_for_post", lambda _url, _platform, _info: [
+        {"id": 1, "type": "audio", "kind": "audio", "url": "https://cdn.example/one.m4a"},
+        {"id": 2, "type": "audio", "kind": "audio", "url": "https://cdn.example/two.mp3"},
+    ])
+    body = api._inspect_payload("https://soundcloud.com/demo/sets/audio", "soundcloud")
+    assert body["mediaCounts"]["audios"] == 2
+    assert body["audioOptions"][0]["id"] == "original"
+
+
+def test_gallery_download_audio_mode_extracts_videos_and_keeps_audio_items(monkeypatch, tmp_path):
+    no_rate_limit(monkeypatch)
+    monkeypatch.setattr(api, "TEMP_ROOT", tmp_path)
+    monkeypatch.setattr(api, "_threads_list_media", lambda _url: [
+        {"id": 1, "type": "photo", "url": "https://cdn.example/photo.jpg"},
+        {"id": 2, "type": "video", "url": "https://cdn.example/video.mp4"},
+        {"id": 3, "type": "audio", "url": "https://cdn.example/audio.m4a"},
+    ])
+    def fake_download(_url, _platform, _items, _indices, settings=None):
+        folder = tmp_path / "audio-mode-job"
+        folder.mkdir(exist_ok=True)
+        photo, video, audio = folder / "foto-001.jpg", folder / "video-002.mp4", folder / "audio-003.m4a"
+        for path in (photo, video, audio):
+            path.write_bytes(b"sample")
+        return folder, [photo, video, audio], []
+    def fake_extract(path):
+        output = path.with_name(path.stem + "-audio.m4a")
+        output.write_bytes(b"extracted-audio")
+        path.unlink()
+        return output
+    monkeypatch.setattr(api, "_download_meta_media_items", fake_download)
+    monkeypatch.setattr(api, "_extract_audio_from_video_file", fake_extract)
+    monkeypatch.setattr(api, "_apply_gallery_settings", lambda files, _payload: (files, []))
+    response = client.post("/api/gallery/download", json={
+        "url": "https://www.threads.com/@demo/post/VIDEO123", "indices": [1, 2, 3], "mode": "audio",
+        "audioFormat": "original", "audioQuality": "best",
+    })
+    assert response.status_code == 200
+    body = response.json()
+    assert body["mode"] == "audio"
+    assert body["count"] == 2
+    assert all("audio" in item["filename"].lower() or item["filename"].endswith(".m4a") for item in body["files"])
 
 
 def test_gallery_download_zip_endpoint(monkeypatch, tmp_path):
@@ -1013,7 +1102,7 @@ def test_instagram_public_fallback_uses_anonymous_graphql_session(monkeypatch):
 
 def test_health_reports_gallery_and_public_fallback_capabilities():
     body = client.get("/health").json()
-    assert body["version"] == "1.24.0"
+    assert body["version"] == "1.24.1"
     assert body["youtubeClientFallbacks"] in (
         ["tv_samsung", "visionos", "web", "web_embedded"],
         ["tv_samsung", "visionos", "web", "mweb", "web_embedded"],
@@ -1735,7 +1824,7 @@ def test_bgutil_provider_status_rejects_version_mismatch(monkeypatch):
 
 def test_health_exposes_v111_youtube_diagnostics_without_sensitive_fields():
     payload = client.get("/health").json()
-    assert payload["version"] == "1.24.0"
+    assert payload["version"] == "1.24.1"
     assert "youtubePoTokenTelemetryAvailable" in payload
     assert payload["youtubeForceIPv4"] is True
     assert payload["youtubeWpc"]["runtimeEnabled"] is False
@@ -2956,7 +3045,7 @@ def test_video_resolution_conversion_does_not_upscale(tmp_path):
     assert probe.stdout.strip() == "160,90"
     assert output.exists() and output.stat().st_size > 0
 
-# v1.24.0 universal single-media menu and yt-dlp mixed playlist coverage.
+# v1.24.x single-media menu, audio extraction and yt-dlp mixed playlist coverage.
 
 def test_ytdlp_gallery_media_items_preserves_video_audio_order_and_page_links():
     info = {"_petik_entries": [
@@ -3091,8 +3180,23 @@ def test_inspect_single_photo_keeps_single_item_for_photo_preview_and_save(monke
     body = response.json()
     assert len(body["mediaItems"]) == 1
     assert body["mediaItems"][0]["type"] == "photo"
-    assert body["videoOptions"] == [] and body["audioOptions"] == []
+    assert body["videoOptions"] == []
+    assert body["audioOptions"] == []
     assert body["mediaCounts"] == {"total": 1, "photos": 1, "videos": 0, "audios": 0}
+
+
+def test_inspect_single_video_item_exposes_audio_extraction_mode(monkeypatch):
+    no_rate_limit(monkeypatch)
+    monkeypatch.setattr(api, "_extract_info", lambda _url: {"id": "video", "title": "One video"})
+    monkeypatch.setattr(api, "_gallery_media_for_post", lambda _url, _platform, _info: [{
+        "id": 1, "sourceIndex": 1, "type": "video", "kind": "video",
+        "url": "https://cdn.example/video.mp4", "directUrl": "https://cdn.example/video.mp4",
+        "extension": "mp4", "label": "Video 1",
+    }])
+    body = api._inspect_payload("https://www.threads.com/@demo/post/VIDEO123", "threads")
+    assert len(body["mediaItems"]) == 1
+    assert body["videoOptions"] == []
+    assert body["audioOptions"][0]["id"] == "extract"
 
 
 def test_meta_gallery_yt_dlp_item_uses_page_extraction_for_video_sound(monkeypatch, tmp_path):
@@ -3139,7 +3243,8 @@ def test_inspect_two_video_playlist_hides_standalone_video_and_audio_actions(mon
     body = response.json()
     assert len(body["mediaItems"]) == 2
     assert body["mediaCounts"] == {"total": 2, "photos": 0, "videos": 2, "audios": 0}
-    assert body["videoOptions"] == [] and body["audioOptions"] == []
+    assert body["videoOptions"] == []
+    assert body["audioOptions"][0]["id"] == "extract"
 
 
 def test_gallery_download_routes_non_gallery_playlist_through_ytdlp(monkeypatch, tmp_path):
