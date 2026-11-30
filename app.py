@@ -40,7 +40,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from yt_dlp import YoutubeDL
 
-APP_VERSION = "1.24.0"
+APP_VERSION = "1.24.1"
 MAX_GALLERY_ITEMS = max(1, min(30, int(os.getenv("MAX_GALLERY_ITEMS", "20"))))
 MAX_GALLERY_SOURCE_ITEMS = MAX_GALLERY_ITEMS * 2  # Mixed carousels can contain video entries between photos.
 MAX_GALLERY_FILE_BYTES = int(os.getenv("MAX_GALLERY_FILE_MB", "20")) * 1024 * 1024
@@ -716,7 +716,7 @@ def _bgutil_provider_status() -> dict:
         try:
             request = urllib.request.Request(
                 f"{base_url}/ping",
-                headers={"User-Agent": "Petik-Health/1.24.0"},
+                headers={"User-Agent": "Petik-Health/1.24.1"},
             )
             with urllib.request.urlopen(request, timeout=1.2) as response:
                 payload = json.loads(response.read(4096).decode("utf-8", errors="replace"))
@@ -729,7 +729,7 @@ def _bgutil_provider_status() -> dict:
         try:
             request = urllib.request.Request(
                 f"{telemetry_url}/stats",
-                headers={"User-Agent": "Petik-Health/1.24.0"},
+                headers={"User-Agent": "Petik-Health/1.24.1"},
             )
             with urllib.request.urlopen(request, timeout=0.8) as response:
                 candidate = json.loads(response.read(4096).decode("utf-8", errors="replace"))
@@ -1728,7 +1728,7 @@ def _preview_url(info: dict, platform: str) -> str | None:
             continue
         ext = str(fmt.get("ext") or "").lower()
         protocol = str(fmt.get("protocol") or "").lower()
-        if ext in {"m3u8", "mpd"} or "m3u8" in protocol or "dash" in protocol:
+        if ext in {item.lstrip(".") for item in IMAGE_EXTENSIONS} | {"m3u8", "mpd"} or "m3u8" in protocol or "dash" in protocol:
             continue
         known = _codec_present(vcodec) and _codec_present(acodec)
         if not known and ext not in {"mp4", "mov", "m4v", "webm"}:
@@ -1743,7 +1743,7 @@ def _preview_url(info: dict, platform: str) -> str | None:
     root_url = _safe_preview_url(info.get("url"))
     ext = str(info.get("ext") or "").lower()
     if root_url and not _is_none_codec(info.get("vcodec")) and not _is_none_codec(info.get("acodec")) \
-            and ext not in {"mp3", "m4a", "aac", "wav", "flac", "ogg", "opus", "m3u8", "mpd"}:
+            and ext not in ({item.lstrip(".") for item in IMAGE_EXTENSIONS} | {"mp3", "m4a", "aac", "wav", "flac", "ogg", "opus", "m3u8", "mpd"}):
         return root_url
     return None
 
@@ -3209,6 +3209,92 @@ def _transcode_media_file(path: Path, media_type: str, settings: dict, max_bytes
         raise RuntimeError("Konversi media melewati batas waktu server.") from exc
 
 
+def _extract_audio_from_video_file(path: Path) -> Path:
+    """Extract the first real audio stream, copying its codec when a safe container is known."""
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("FFmpeg belum tersedia untuk mengekstrak audio dari video.")
+
+    codec = ""
+    ffprobe = shutil.which("ffprobe")
+    if ffprobe:
+        try:
+            probe = subprocess.run(
+                [ffprobe, "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=codec_name",
+                 "-of", "default=noprint_wrappers=1:nokey=1", str(path)],
+                capture_output=True, text=True, timeout=20, check=False,
+            )
+            if probe.returncode == 0:
+                codec = (probe.stdout or "").strip().splitlines()[0].lower() if (probe.stdout or "").strip() else ""
+        except subprocess.TimeoutExpired:
+            codec = ""
+    if not codec:
+        raise RuntimeError("Video ini tidak memiliki trek audio yang dapat diekstrak.")
+
+    # For known formats, preserve the original audio bitstream instead of upsampling or
+    # re-encoding it. Less common codecs use a compatible AAC/M4A fallback.
+    source_containers = {
+        "aac": ".m4a", "alac": ".m4a", "mp3": ".mp3", "opus": ".opus",
+        "vorbis": ".ogg", "flac": ".flac", "pcm_s16le": ".wav",
+        "pcm_s24le": ".wav", "pcm_s32le": ".wav",
+    }
+    copy_codec = codec in source_containers
+    extension = source_containers.get(codec, ".m4a")
+    output = path.with_name(path.stem + "-audio" + extension)
+    args = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-threads", "1",
+            "-i", str(path), "-map", "0:a:0", "-vn"]
+    if copy_codec:
+        args += ["-c:a", "copy"]
+    else:
+        args += ["-c:a", "aac", "-b:a", "192k"]
+    if extension == ".m4a":
+        args += ["-movflags", "+faststart"]
+    args += [str(output)]
+    try:
+        result = subprocess.run(args, capture_output=True, text=True, timeout=240, check=False)
+        if result.returncode != 0 or not output.exists() or output.stat().st_size <= 0:
+            detail = (result.stderr or "").strip().splitlines()
+            reason = detail[-1][:180] if detail else "Video tidak memiliki trek audio yang dapat diekstrak."
+            if any(term in reason.lower() for term in ("matches no streams", "stream map", "does not contain any stream", "no such file")):
+                reason = "Video ini tidak memiliki trek audio yang dapat diekstrak."
+            raise RuntimeError(reason)
+        if output.stat().st_size > MAX_GALLERY_FILE_BYTES:
+            output.unlink(missing_ok=True)
+            raise RuntimeError("Hasil audio melebihi batas ukuran berkas Petik.")
+        path.unlink(missing_ok=True)
+        return output
+    except subprocess.TimeoutExpired as exc:
+        output.unlink(missing_ok=True)
+        raise RuntimeError("Ekstraksi audio melewati batas waktu server.") from exc
+
+
+def _apply_gallery_mode(files: list[Path], mode: str = "all") -> tuple[list[Path], list[dict]]:
+    """Select Carousel output type: video keeps photo/video; audio extracts video tracks and keeps standalone audio."""
+    mode = mode if mode in {"video", "audio"} else "all"
+    output: list[Path] = []
+    failures: list[dict] = []
+    for path in files:
+        media_type = _gallery_item_type(path)
+        if mode == "video" and media_type == "audio":
+            path.unlink(missing_ok=True)
+            continue
+        if mode == "audio" and media_type == "photo":
+            path.unlink(missing_ok=True)
+            continue
+        if mode == "audio" and media_type == "video":
+            try:
+                output.append(_extract_audio_from_video_file(path))
+            except Exception as exc:
+                path.unlink(missing_ok=True)
+                failures.append({
+                    "type": "video", "filename": path.name[:140],
+                    "message": str(exc)[:180] or "Video tidak memiliki audio yang bisa diekstrak.",
+                })
+            continue
+        output.append(path)
+    return output, failures
+
+
 def _apply_gallery_settings(files: list[Path], payload: dict | None = None) -> tuple[list[Path], list[dict]]:
     """Apply requested settings per file; keep successful items if one conversion fails."""
     settings = _gallery_settings(payload)
@@ -3577,20 +3663,27 @@ def _inspect_payload(url: str, platform: str) -> dict:
     # Embedded audio belongs to its video and is never exposed as a second Save Audio action.
     if len(media_items) > 1:
         videos, audios = [], []
+        # Audio mode is a download action, not a separately attached post item.
+        if video_count or audio_count:
+            audios = [{"id": "extract" if video_count else "original", "label": "Ekstrak audio dari video" if video_count else "Audio asli"}]
     elif len(media_items) == 1:
         item_type = media_items[0].get("type")
         if item_type == "photo":
             videos, audios = [], []
         elif item_type == "video":
-            audios = []
+            # Keep the video as one post item while exposing an audio-extraction action.
+            audios = [{"id": "extract", "label": "Ekstrak audio dari video"}]
         elif item_type == "audio":
             videos = []
+            if not audios:
+                audios = [{"id": "original", "label": "Audio asli"}]
     elif info:
         # A single video commonly exposes a separate audio-only format internally.
         # That format is the video's sound track, not a separate post attachment.
         direct_audio = _direct_media_urls(info, platform).get("audio")
         if videos or _preview_url(info, platform):
-            audios = []
+            # The audio-only stream is an extraction option for this same video.
+            audios = [{"id": "extract", "label": "Ekstrak audio dari video"}]
         elif audios and direct_audio:
             videos = []
     title = str((info or {}).get("title") or (f"Media · {platform.title()}" if media_items else "Media"))[:300]
@@ -4021,7 +4114,7 @@ def server_info(request: Request):
     if SERVICE_ROLE != "social":
         features.append("youtube-po-token-provider")
     if SERVICE_ROLE != "youtube":
-        features += ["mixed-media-gallery", "single-media-actions", "multi-media-selection", "mixed-media-zip-download", "threads-public-photo-video-gallery", "audio-video-mux-preservation", "multi-format-per-media-type"]
+        features += ["mixed-media-gallery", "single-media-actions", "multi-media-selection", "mixed-media-zip-download", "threads-public-photo-video-gallery", "audio-video-mux-preservation", "multi-format-per-media-type", "single-video-audio-extraction", "carousel-audio-mode"]
     features.append("temporary-tunnel")
     return {
         "cobalt": {
@@ -4369,7 +4462,7 @@ def youtube_network_diagnostics(request: Request):
         try:
             req = urllib.request.Request(
                 target,
-                headers={"User-Agent": "Mozilla/5.0 Petik-Network-Diagnostic/1.24.0", "Accept": "*/*"},
+                headers={"User-Agent": "Mozilla/5.0 Petik-Network-Diagnostic/1.24.1", "Accept": "*/*"},
                 method="GET",
             )
             with urllib.request.urlopen(req, timeout=8) as response:
@@ -4486,6 +4579,16 @@ def download_gallery(payload: dict, request: Request):
                 raise RuntimeError("Extractor tidak menemukan daftar media publik yang dapat diunduh satu per satu.")
             job_dir, files, failures = _download_ytdlp_gallery_items(url, platform, items, raw_indices, payload)
 
+        # The selected mode is independent from the Carousel media count.
+        requested_mode = str(payload.get("mode") or "all").strip().lower()
+        if requested_mode not in {"all", "video", "audio"}:
+            requested_mode = "all"
+        files, mode_failures = _apply_gallery_mode(files, requested_mode)
+        failures.extend(mode_failures)
+        if not files:
+            detail = failures[0].get("message") if failures else ("Tidak ada foto/video yang cocok untuk mode Video." if requested_mode == "video" else "Tidak ada audio atau video dengan trek audio untuk mode Audio." if requested_mode == "audio" else "Tidak ada media yang berhasil diunduh.")
+            raise RuntimeError(f"Tidak ada media yang berhasil diproses untuk mode {requested_mode}. {detail}")
+
         # Apply format/resolution/bitrate settings exactly once per selected file.
         files, setting_failures = _apply_gallery_settings(files, payload)
         failures.extend(setting_failures)
@@ -4504,7 +4607,7 @@ def download_gallery(payload: dict, request: Request):
             token = _store_file(archive, "petik-media.zip")
             job_dir = None
             return {"status": "tunnel", "url": f"{_base_url(request)}/api/file/{token}",
-                    "filename": "petik-media.zip", "count": len(files), "service": platform,
+                    "filename": "petik-media.zip", "count": len(files), "service": platform, "mode": requested_mode,
                     "failedCount": len(failures), "failures": failures}
 
         file_results = []
@@ -4518,7 +4621,7 @@ def download_gallery(payload: dict, request: Request):
             file_results.append({"url": f"{_base_url(request)}/api/file/{token}", "filename": target.name})
         shutil.rmtree(job_dir, ignore_errors=True)
         job_dir = None
-        return {"status": "ready", "files": file_results, "count": len(file_results), "service": platform,
+        return {"status": "ready", "files": file_results, "count": len(file_results), "service": platform, "mode": requested_mode,
                 "failedCount": len(failures), "failures": failures}
     except ValueError as exc:
         return _error("error.api.gallery.selection", str(exc), 400)

@@ -1,17 +1,17 @@
-# Petik Universal API v1.24.0
+# Petik Universal API v1.24.1
 
-> **v1.24.0:** menerapkan aturan media tunggal dan Carousel secara universal, memperluas deteksi playlist foto/video/audio, serta mengunduh video playlist melalui URL halaman yt-dlp agar trek audio dan video digabungkan. v1.23.0 Threads tetap dipertahankan.
+> **v1.24.1:** memperbaiki pemilih Video/Audio setelah inspeksi, menambahkan ekstraksi trek audio untuk video tunggal dan Carousel, serta mempertahankan codec audio asli jika dikenali. v1.23.0 Threads tetap dipertahankan.
 
 > **Arsitektur:** `PETIK_ROLE=social` menangani semua platform selain YouTube; `PETIK_ROLE=youtube` khusus YouTube dengan WARP + BgUtils. Rincian pemisahan ada di `PETIK-v1.19-LANGKAH.md`; fitur restart server YouTube ada di `PETIK-v1.21-LANGKAH.md`.
 
-Petik adalah backend publik berbasis FastAPI, yt-dlp, gallery-dl, Deno/EJS, BgUtils PO Token Provider, HTTPX, curl-cffi, dan FFmpeg. v1.24.0 menyeragamkan klasifikasi media tunggal dan media jamak serta memakai re-ekstraksi yt-dlp per halaman untuk menjaga audio di dalam unduhan video. Pengaturan format/kualitas v1.22.0 dan perbaikan Threads v1.23.0 tetap dipertahankan. Format asli/kualitas tertinggi menjadi default; konversi opsional menggunakan FFmpeg. YouTube, dua role service, resolver sosial, dan unduhan berbasis file-token tetap dipertahankan.
+Petik adalah backend publik berbasis FastAPI, yt-dlp, gallery-dl, Deno/EJS, BgUtils PO Token Provider, HTTPX, curl-cffi, dan FFmpeg. v1.24.1 menambahkan mode Audio yang dapat mengekstrak trek suara dari video tunggal maupun Carousel, serta mempertahankan audio mandiri. Mode Video menjaga foto dan video, dan preview tidak lagi salah membaca URL foto sebagai video. Pengaturan format/kualitas v1.22.0 dan perbaikan Threads v1.23.0 tetap dipertahankan. Format asli/kualitas tertinggi menjadi default; konversi opsional menggunakan FFmpeg. YouTube, dua role service, resolver sosial, dan unduhan berbasis file-token tetap dipertahankan.
 
-## Deployment v1.24.0
+## Deployment v1.24.1
 
-- Pasang website v3.12.0 dari ZIP website pada repository `taupik15/petik`. Ekstrak ZIP dan unggah isi folder ke root repository, bukan ZIP sebagai file.
-- Pasang backend v1.24.0 dari ZIP API pada repository `taupik15/petik-universal-api`. Kedua service Render tetap memakai repository dan branch backend yang sama.
+- Pasang website v3.12.1 dari ZIP website pada repository `taupik15/petik`. Ekstrak ZIP dan unggah isi folder ke root repository, bukan ZIP sebagai file.
+- Pasang backend v1.24.1 dari ZIP API pada repository `taupik15/petik-universal-api`. Kedua service Render tetap memakai repository dan branch backend yang sama.
 - Pertahankan `PETIK_ROLE=youtube` pada service YouTube dan `PETIK_ROLE=social` pada service Universal. URL API di website tetap: YouTube `https://petik-universal-api-i3u5.onrender.com`; sosial `https://petik-universal-api-masx.onrender.com`.
-- Setelah source backend diperbarui, kedua service Render akan deploy dari repo yang sama. Verifikasi `/health` pada kedua service: versi `1.24.0`, role sesuai service.
+- Setelah source backend diperbarui, kedua service Render akan deploy dari repo yang sama. Verifikasi `/health` pada kedua service: versi `1.24.1`, role sesuai service.
 - ZIP berisi source dan dokumentasi; tidak berisi token, cookie, atau nilai rahasia. Paket ini belum diunggah ke GitHub atau di-deploy ke Render.
 
 ## Perubahan v1.15.0
@@ -50,7 +50,7 @@ Tes offline memeriksa konfigurasi retry khusus YouTube, memastikan retry platfor
 ---
 
 
-## v1.24.0 — media tunggal, Carousel universal, dan audio-video
+## v1.24.1 — media tunggal, Carousel universal, dan audio-video
 
 - `POST /api/inspect` mempertahankan `mediaItems[]` sebagai daftar kanonis. Bila terdeteksi dua media atau lebih, opsi unduhan tunggal `videoOptions` dan `audioOptions` dikosongkan agar UI mengarahkan semua unduhan melalui Carousel.
 - Bila hanya satu foto, satu video, atau satu audio yang tersedia, jenis media tersebut tetap bisa dipratinjau dan disimpan lewat jalur tunggal. Trek audio yang melekat pada satu video tidak dianggap sebagai lampiran audio terpisah.
@@ -291,3 +291,7 @@ Folder `tests/` berisi 146 tes offline pada v1.15.0 untuk parser Instagram/Threa
 **WPC experiment:** `Dockerfile.wpc`, `YOUTUBE_POT_PROVIDER_MODE=wpc`, `YOUTUBE_WPC_ENABLED=1`, `YOUTUBE_WPC_BROWSER_PATH=/usr/bin/chromium`, BgUtils provider disabled in that image. Switch the Render Dockerfile Path back to `./Dockerfile` to restore the standard profile.
 
 The YouTube PO Token guide lists `mweb` as requiring a GVS PO Token currently, while `tv` and `web_embedded` have their own format restrictions. Therefore, WPC is tested here as an alternative provider for the token stage; it is not claimed to cure an Innertube Player API bot-check that happens before format delivery.
+
+
+## v1.24.1 — Mode Video/Audio Carousel
+Endpoint `/api/gallery/download` menerima `mode: "video"` atau `mode: "audio"`. Mode Audio melewati foto, mempertahankan audio mandiri, dan mengekstrak trek audio dari setiap video terpilih ke M4A sebelum menerapkan pengaturan format/bitrate. Mode Video melewati audio mandiri serta mempertahankan foto dan video. Tanpa field `mode`, API mempertahankan perilaku kompatibilitas sebelumnya.
