@@ -1,9 +1,3 @@
-# Petik v1.19: satu entri service dipakai bersama oleh kedua server (YouTube dan sosmed).
-# PETIK_ROLE sengaja sync:false: isi manual di dashboard Render per service
-#   server YouTube -> youtube, server sosmed -> social
-# Peran social otomatis mematikan WARP dan BgUtils di start.sh, jadi nilai di bawah aman untuk keduanya.
-# PUBLIC_BASE_URL sengaja tidak diisi.
-# Hanya acuan env. Bila nama service di Render berbeda (mis. petik-yt-api), deploy manual saja dan isi env lewat dashboard.
 services:
   - type: web
     name: petik-universal-api
@@ -12,12 +6,6 @@ services:
     dockerfilePath: ./Dockerfile
     healthCheckPath: /health
     envVars:
-      - key: PETIK_ROLE
-        sync: false
-      - key: YOUTUBE_RESTART_TOKEN
-        sync: false
-      - key: ALLOWED_ORIGINS
-        value: "https://taupikh1.github.io,https://taupik15.github.io"
       - key: MAX_FILE_MB
         value: "140"
       - key: MAX_DURATION_SECONDS
@@ -25,56 +13,8 @@ services:
       - key: FILE_TTL_SECONDS
         value: "1800"
       - key: MAX_CONCURRENT_DOWNLOADS
-        value: "2"
+        value: "1"
       - key: RATE_LIMIT_COUNT
-        value: "40"
+        value: "20"
       - key: RATE_LIMIT_WINDOW_SECONDS
-        value: "300"
-      - key: YTDLP_AUTO_UPDATE
-        value: "1"
-      - key: BGUTIL_POT_PROVIDER_ENABLED
-        value: "1"
-      - key: BGUTIL_POT_PROVIDER_URL
-        value: "http://127.0.0.1:4416"
-      - key: BGUTIL_PROVIDER_PORT
-        value: "4416"
-      - key: BGUTIL_TELEMETRY_PORT
-        value: "4417"
-      - key: BGUTIL_TELEMETRY_URL
-        value: "http://127.0.0.1:4417"
-      - key: YOUTUBE_FORCE_IPV4
-        value: "1"
-      - key: YOUTUBE_MIN_ATTEMPT_INTERVAL_SECONDS
-        value: "5"
-      - key: YOUTUBE_CLIENT_FALLBACK_INTERVAL_SECONDS
-        value: "2"
-      - key: YOUTUBE_RATE_LIMIT_COOLDOWN_SECONDS
-        value: "300"
-      - key: YOUTUBE_SLEEP_INTERVAL_REQUESTS
-        value: "1"
-      - key: YOUTUBE_INFO_CACHE_TTL_SECONDS
-        value: "45"
-      - key: YOUTUBE_WARP_ENABLED
-        value: "1"
-      - key: WARP_POOL_SIZE
-        value: "2"
-      - key: WARP_ROTATE_ENABLED
-        value: "1"
-      - key: WARP_ROTATE_INTERVAL_SECONDS
-        value: "600"
-      - key: YOUTUBE_PROXY_BURN_SECONDS
-        value: "120"
-      - key: YOUTUBE_WPC_ENABLED
-        value: "0"
-      - key: YOUTUBE_POT_PROVIDER_MODE
-        value: "bgutil"
-      - key: BGUTIL_PROVIDER_START_TIMEOUT
-        value: "25"
-      - key: MAX_GALLERY_ITEMS
-        value: "20"
-      - key: MAX_GALLERY_FILE_MB
-        value: "20"
-      - key: MAX_GALLERY_VIDEO_MB
-        value: "140"
-      - key: MAX_GALLERY_TOTAL_MB
         value: "300"

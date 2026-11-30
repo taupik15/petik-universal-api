@@ -1,37 +1,44 @@
-# Petik Universal API v1.27.0
+# Petik Universal Extractor API
 
-Backend FastAPI untuk website Petik. Tetap menggunakan satu repository/branch yang sama untuk dua service Render:
+Backend Petik berbasis FastAPI, yt-dlp, Deno/EJS, dan FFmpeg. API mendukung dua pola:
 
-- YouTube: `PETIK_ROLE=youtube` — `https://petik-universal-api-i3u5.onrender.com`
-- Platform selain YouTube: `PETIK_ROLE=social` — `https://petik-universal-api-masx.onrender.com`
+- Native Petik: `POST /api/inspect` untuk memeriksa metadata, opsi format, dan URL stream progresif untuk preview video; `POST /api/download` memproses format yang dipilih.
+- Cobalt-compatible: `GET /` menampilkan daftar layanan dan `POST /` mengembalikan `status: tunnel` agar frontend lama masih dapat bekerja.
 
-## Perubahan v1.27.0
+## Deploy lewat Render
 
-- **Pinterest:** endpoint `/api/file/{token}` secara eksplisit mengirim `Content-Disposition: attachment`, termasuk nama file ASCII/UTF-8, agar browser menangani berkas sebagai unduhan.
-- **Reddit:** parser JSON halaman mengenali blok `application/ld+json`; foto galeri tetap dipisahkan dari thumbnail video. Saat domain Reddit utama mengembalikan status tertentu, resolver mencoba HTML `old.reddit.com` satu kali sebagai fallback first-party. Tidak memakai login/cookie atau melewati challenge. Akses anonim tetap dapat ditolak oleh Reddit.
-- **Spotify:** mengenali tautan `open.spotify.com` dan `spotify.link`, mengarahkan tautan pendek hanya melalui host milik Spotify, lalu mengambil metadata resmi dari oEmbed. Preview memakai embed resmi Spotify. Tidak menyediakan unduhan stream Spotify.
-- **Apple Music:** mengenali tautan katalog dan short link Apple, membaca metadata halaman publik, serta mengambil preview resmi dari iTunes Lookup bila tersedia. Tidak mengunduh file katalog penuh dan tidak melewati DRM.
-- Health endpoint mencantumkan dukungan metadata musik dan batas akses Reddit.
-- Service role, routing split YouTube/sosial, extractor lama, Pinterest Audio, X Audio, Carousel, dan pengaturan format/kualitas dipertahankan.
+1. Buat atau buka repository GitHub `petik-universal-api`.
+2. Unggah seluruh isi ZIP backend ini ke root repository (bukan file ZIP-nya).
+3. Pastikan `Dockerfile`, `app.py`, `requirements.txt`, dan `render.yaml` berada langsung di root.
+4. Di Render, buka Blueprint `petik-universal-api`, lalu jalankan Manual Sync / Apply jika diminta.
+5. Tunggu deploy berstatus **Live**.
+6. Tes `https://NAMA-LAYANAN.onrender.com/health`; versi yang baru harus menampilkan `1.4.0`.
+7. Tes URL root `/`; daftar `cobalt.services` harus memuat layanan yang ditawarkan.
 
-## Deployment v1.27.0 melalui iPhone
+## Platform dan batas dukungan
 
-1. Unduh ZIP API v1.27.0 dan ekstrak di iPhone.
-2. Buka repository `taupik15/petik-universal-api` pada GitHub, melalui branch yang sudah terhubung ke kedua service Render.
-3. Unggah **isi ZIP** ke root repository dan ganti berkas rilis sebelumnya. Jangan mengunggah ZIP sebagai satu file.
-4. Render akan membangun ulang kedua service dari branch yang sama. Jangan membuat service baru.
-5. Periksa Environment pada masing-masing service. Pertahankan `PETIK_ROLE=youtube` untuk service YouTube dan `PETIK_ROLE=social` untuk service sosial. Jangan mengubah variabel lain yang sudah berfungsi.
-6. Setelah deploy selesai, buka `/health` pada kedua URL. Keduanya harus melaporkan versi `1.27.0`; service YouTube harus ber-role `youtube`, service sosial ber-role `social`.
-7. Website v3.14.0 harus diunggah terpisah ke repository `taupik15/petik`.
+Backend mengenali YouTube, Instagram, Facebook, TikTok, X/Twitter, Reddit, Vimeo, Pinterest, SoundCloud, Telegram publik, Threads publik, serta Snapchat Spotlight. Pengenalan tautan tidak menjamin semua postingan berhasil diekstrak. Situs dapat mengganti API, membatasi IP server, membutuhkan login, atau mengubah proteksi.
 
-## Keamanan dan batas layanan musik
+Batasan khusus:
 
-Spotify dipakai untuk pengenalan tautan, metadata oEmbed, dan pemutar resmi. Apple Music menggunakan metadata katalog publik dan preview resmi yang disediakan Apple. Kedua layanan ditandai `downloadUnavailable`; endpoint unduhan menolak permintaan file penuh. Pencocokan lagu lintas-katalog ke file penuh dari sumber ketiga belum diterapkan pada rilis ini karena belum ada sumber audio yang tervalidasi legal dan konsisten. Tidak ada bypass DRM, login, atau kontrol akses.
+- YouTube dapat tetap menolak IP server Render atau meminta autentikasi. Deno dipasang karena yt-dlp memerlukan JavaScript runtime dan EJS untuk menyelesaikan tantangan JavaScript YouTube; Deno membantu, tetapi tidak mengatasi semua pembatasan server-side.
+- Snapchat Spotlight adalah best-effort; extractor yt-dlp pernah dilaporkan gagal akibat perubahan Next.js data pada beberapa tautan.
+- Telegram hanya mendukung postingan channel/grup publik, misalnya `t.me/nama_channel/123`. Tautan privat, invite, chat pribadi, konten protected, dan `t.me/c/...` tidak didukung.
+- Threads hanya untuk postingan publik. Meta dapat mengubah struktur halaman kapan saja.
+- Media privat atau yang perlu login/cookies tidak didukung.
+- Batas file default 140 MiB, durasi 60 menit, satu proses media bersamaan, dan 20 permintaan per IP dalam lima menit.
+- Render Free dapat tidur setelah tidak aktif; permintaan pertama bisa lambat. File hasil proses disimpan sementara dan akan kedaluwarsa.
 
-## Batas Reddit
+## Urutan API di frontend Petik
 
-Resolver mencoba gallery-dl, halaman HTML publik, Shreddit player, JSON posting, CDN media, serta satu fallback HTML first-party `old.reddit.com` ketika sesuai. Reddit dapat membatasi `.json` anonim, HTML, IP server, atau meminta challenge. Kegagalan akses semacam ini tidak dapat dijamin teratasi oleh parser. Petik tidak meminta password atau cookie Reddit pengguna.
+1. API khusus yang diisi pengguna (jika ada).
+2. API Petik sendiri: `https://petik-universal-api-masx.onrender.com`.
+3. Cobalt API sebagai cadangan.
 
-## Catatan
+## Variabel lingkungan
 
-Tidak ada deployment yang dilakukan oleh proses pembuatan paket ini. Hasil uji lokal bukan bukti bahwa layanan Render atau setiap tautan live berhasil diakses.
+`PUBLIC_BASE_URL`, `ALLOWED_ORIGINS`, `MAX_FILE_MB`, `MAX_DURATION_SECONDS`, `FILE_TTL_SECONDS`, `MAX_CONCURRENT_DOWNLOADS`, `RATE_LIMIT_COUNT`, `RATE_LIMIT_WINDOW_SECONDS`, dan `TEMP_DIR`.
+
+## Tes
+
+Folder `tests/` berisi tes offline untuk validasi platform, endpoint inspect dan URL preview progresif, deteksi direct-media URL, endpoint download, kompatibilitas Cobalt, tunnel file, format MP3, filter durasi, dan kualitas video. Tes tiruan tidak membuktikan keberhasilan unduhan langsung dari situs sumber.
