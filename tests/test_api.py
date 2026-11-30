@@ -63,7 +63,7 @@ def test_health_endpoint_and_version():
     response = client.get("/health")
     assert response.status_code == 200
     assert response.json()["status"] == "healthy"
-    assert response.json()["version"] == "1.27.0"
+    assert response.json()["version"] == "1.28.0"
     assert "javascriptRuntime" in response.json()
     assert response.json()["youtubePoTokenProvider"] == "bgutil-http"
     assert isinstance(response.json()["youtubePoTokenProviderReady"], bool)
@@ -1038,6 +1038,17 @@ def test_threads_gallery_download_routes_to_public_page_resolver(monkeypatch, tm
 def test_dailymotion_and_linkedin_are_recognised():
     assert api._normalise_and_validate("https://www.dailymotion.com/video/x123abc")[1] == "dailymotion"
     assert api._normalise_and_validate("https://dai.ly/x123abc")[1] == "dailymotion"
+
+
+def test_dailymotion_format_selector_prefers_muxed_streams():
+    assert api._download_format_selector("dailymotion", "video", "max") == "best/bestvideo+bestaudio"
+    assert api._download_format_selector("dailymotion", "video", "720") == "best[height<=720]/bestvideo[height<=720]+bestaudio/best[height<=720]"
+    assert api._download_format_selector("dailymotion", "audio", "best") == "bestaudio/best"
+
+
+def test_other_platform_format_selector_keeps_existing_behavior():
+    assert api._download_format_selector("instagram", "video", "max") == "bestvideo+bestaudio/best"
+    assert api._download_format_selector("instagram", "video", "720") == "bestvideo[height<=720]+bestaudio/best[height<=720]"
     assert api._normalise_and_validate("https://www.linkedin.com/posts/example_123")[1] == "linkedin"
 
 
@@ -1104,7 +1115,7 @@ def test_instagram_public_fallback_uses_anonymous_graphql_session(monkeypatch):
 
 def test_health_reports_gallery_and_public_fallback_capabilities():
     body = client.get("/health").json()
-    assert body["version"] == "1.27.0"
+    assert body["version"] == "1.28.0"
     assert body["youtubeClientFallbacks"] in (
         ["tv_samsung", "visionos", "web", "web_embedded"],
         ["tv_samsung", "visionos", "web", "mweb", "web_embedded"],
@@ -1826,7 +1837,7 @@ def test_bgutil_provider_status_rejects_version_mismatch(monkeypatch):
 
 def test_health_exposes_v111_youtube_diagnostics_without_sensitive_fields():
     payload = client.get("/health").json()
-    assert payload["version"] == "1.27.0"
+    assert payload["version"] == "1.28.0"
     assert "youtubePoTokenTelemetryAvailable" in payload
     assert payload["youtubeForceIPv4"] is True
     assert payload["youtubeWpc"]["runtimeEnabled"] is False
@@ -3548,7 +3559,7 @@ def test_single_video_audio_download_extracts_track_when_ytdlp_returns_muxed_vid
 
 def test_health_reports_x_tiktok_reddit_and_pinterest_resolvers():
     body = client.get("/health").json()
-    assert body["version"] == "1.27.0"
+    assert body["version"] == "1.28.0"
     assert body["pinterestMediaResolver"] == "gallery-dl+yt-dlp+pin-resource+embedded-redux+pinimg-direct"
     assert body["redditPublicMediaResolver"] == "gallery-dl+anonymous-page-html+old-reddit-html-best-effort+shreddit-player+post-json-best-effort+reddit-cdn"
     assert body["redditPublicDiagnostics"]["lastOutcome"] in {"not-run", "page_received", "no_media"}
