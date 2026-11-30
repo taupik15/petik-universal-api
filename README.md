@@ -1,54 +1,25 @@
-# Petik Universal API v1.24.1
+# Petik Universal API v1.25.0
 
-> **v1.24.1:** memperbaiki pemilih Video/Audio setelah inspeksi, menambahkan ekstraksi trek audio untuk video tunggal dan Carousel, serta mempertahankan codec audio asli jika dikenali. v1.23.0 Threads tetap dipertahankan.
+> **v1.25.0:** memperbaiki ekstraksi foto/video Pinterest, fallback publik Reddit tanpa cookie, preview video-only TikTok, dan alur Audio video tunggal X/Pinterest. Fitur Carousel, audio extraction, dan split service YouTube/sosial tetap dipertahankan.
 
-> **Arsitektur:** `PETIK_ROLE=social` menangani semua platform selain YouTube; `PETIK_ROLE=youtube` khusus YouTube dengan WARP + BgUtils. Rincian pemisahan ada di `PETIK-v1.19-LANGKAH.md`; fitur restart server YouTube ada di `PETIK-v1.21-LANGKAH.md`.
+Petik adalah backend berbasis FastAPI, yt-dlp, gallery-dl, FFmpeg, HTTPX, dan curl-cffi. Extractor tetap spesifik untuk setiap platform; hasilnya dinormalisasi ke tipe foto, video, atau audio. Audio dari video diekstrak melalui FFmpeg bila extractor mengembalikan berkas video muxed. Foto Pinterest diunduh langsung dari CDN pinimg yang divalidasi; video tetap diproses melalui halaman Pin/yt-dlp. Reddit mencoba gallery-dl dan fallback HTML publik tanpa cookie. Tidak ada login atau cookie pengguna yang diwajibkan.
 
-Petik adalah backend publik berbasis FastAPI, yt-dlp, gallery-dl, Deno/EJS, BgUtils PO Token Provider, HTTPX, curl-cffi, dan FFmpeg. v1.24.1 menambahkan mode Audio yang dapat mengekstrak trek suara dari video tunggal maupun Carousel, serta mempertahankan audio mandiri. Mode Video menjaga foto dan video, dan preview tidak lagi salah membaca URL foto sebagai video. Pengaturan format/kualitas v1.22.0 dan perbaikan Threads v1.23.0 tetap dipertahankan. Format asli/kualitas tertinggi menjadi default; konversi opsional menggunakan FFmpeg. YouTube, dua role service, resolver sosial, dan unduhan berbasis file-token tetap dipertahankan.
+## Deployment v1.25.0
 
-## Deployment v1.24.1
+- Unggah isi ZIP API v1.25.0 ke repository `taupik15/petik-universal-api` pada branch yang dipakai kedua service Render.
+- Pertahankan service YouTube dengan `PETIK_ROLE=youtube` dan service sosial dengan `PETIK_ROLE=social`.
+- URL website tetap: YouTube `https://petik-universal-api-i3u5.onrender.com`; platform sosial lainnya `https://petik-universal-api-masx.onrender.com`.
+- Verifikasi `/health` pada kedua service: versi `1.25.0`, role sesuai service, `ffmpegAvailable=true`, dan fitur resolver sosial tersedia pada service social.
+- Jangan menyalin `.env`, token, cookie, atau kredensial ke repository. Tidak ada deployment yang dilakukan oleh pembuatan paket ini.
 
-- Pasang website v3.12.1 dari ZIP website pada repository `taupik15/petik`. Ekstrak ZIP dan unggah isi folder ke root repository, bukan ZIP sebagai file.
-- Pasang backend v1.24.1 dari ZIP API pada repository `taupik15/petik-universal-api`. Kedua service Render tetap memakai repository dan branch backend yang sama.
-- Pertahankan `PETIK_ROLE=youtube` pada service YouTube dan `PETIK_ROLE=social` pada service Universal. URL API di website tetap: YouTube `https://petik-universal-api-i3u5.onrender.com`; sosial `https://petik-universal-api-masx.onrender.com`.
-- Setelah source backend diperbarui, kedua service Render akan deploy dari repo yang sama. Verifikasi `/health` pada kedua service: versi `1.24.1`, role sesuai service.
-- ZIP berisi source dan dokumentasi; tidak berisi token, cookie, atau nilai rahasia. Paket ini belum diunggah ke GitHub atau di-deploy ke Render.
+## Fitur dan batas penting v1.25.0
 
-## Perubahan v1.15.0
-
-- **Retry YouTube dimatikan pada semua lapisan yt-dlp:** `retries=0`, `extractor_retries=0`, `fragment_retries=0`, dan `file_access_retries=0`.
-- **Request fragmen diserialkan:** `concurrent_fragment_downloads=1` hanya untuk YouTube. Extractor sosial tetap menggunakan retry dan konkurensi sebelumnya.
-- **429 diprioritaskan:** bila logger yt-dlp sudah mencatat HTTP 429, pesan bot-check yang muncul sesudahnya tidak boleh menutupi kejadian 429.
-- **Status HTTP dipertahankan:** error upstream YouTube 429 dari `/api/inspect` dan `/api/download` dikembalikan sebagai HTTP 429 dengan header `Retry-After` berisi sisa cooldown atau nilai default cooldown. Header ini juga diekspos lewat CORS agar website GitHub Pages dapat membacanya.
-- **Health dapat diaudit:** `/health` menambahkan `youtubeRequestPolicy` untuk menunjukkan jumlah retry dan konkurensi YouTube.
-- **Website patch v1.15:** menampilkan pesan rate limit yang lebih jelas dan menghitung waktu tunggu dari header `Retry-After` jika tersedia. Tombol Simpan tidak diaktifkan ketika tidak ada format media.
-- **Tidak ada pengelakan pembatasan:** tidak memakai proxy pihak ketiga atau impersonasi otomatis; satu-satunya rotasi IP adalah penggantian identitas Cloudflare WARP gratis milik server sendiri (v1.20, `warp_rotate.sh`). `curl_cffi`, WPC, cookies, dan opsi Innertube eksperimental tetap mengikuti konfigurasi opt-in yang sudah ada.
-
-## Temuan dan batas diagnosis
-
-Deployment v1.14 yang diuji pengguna mengembalikan HTTP 429 dari YouTube. Ini membuktikan permintaan dari lingkungan server dibatasi pada saat pengujian, tetapi belum membuktikan satu alamat IP tertentu atau seluruh rentang IP Render yang menjadi penyebab. Dokumentasi Render menyatakan layanan pada region yang sama dapat memakai alamat dari rentang outbound bersama. Pengujian region perlu dilakukan melalui deployment uji yang terpisah; v1.15 tidak memindahkan service atau mengubah lokasi deployment.
-
-Dokumentasi PO Token yt-dlp saat ini membedakan tahap Player API dan GVS. Untuk `mweb`, kebutuhan PO Token yang tercantum saat ini adalah GVS; oleh karena itu provider BgUtils tidak dianggap sebagai penyebab utama ketika ekstraksi berhenti lebih awal di Player API atau pada HTTP 429. BgUtils tetap dipertahankan untuk tahap stream yang memang membutuhkannya.
-
-Sumber teknis yang dirujuk:
-- Render outbound IP ranges: https://render.com/docs/outbound-ip-addresses
-- yt-dlp YouTube PO Token Guide: https://github.com/yt-dlp/yt-dlp/wiki/PO-Token-Guide
-- yt-dlp YouTube extractor documentation: https://github.com/yt-dlp/yt-dlp/wiki/Extractors
-
-## Hal yang sengaja tidak diaktifkan
-
-- `YOUTUBE_HTTP_IMPERSONATE`: tetap kosong secara default. Mengubah fingerprint HTTP tidak menghilangkan rate limit pada egress IP dan dapat mengurangi stabilitas.
-- `YOUTUBE_INNERTUBE_HOST`, `YOUTUBE_INNERTUBE_KEY`, `YOUTUBE_PLAYER_SKIP`, `YOUTUBE_VISITOR_DATA`: tetap opt-in; jangan mengisi nilai tebakan atau data sesi orang lain.
-- WPC/Chromium: tetap eksperimental dan tidak aktif pada profil Render Free standar.
-- Cookies: mekanisme opsional dari v1.14 tetap tersedia, tetapi kredensial/cookies tidak dimasukkan ke ZIP, GitHub, atau log. Gunakan hanya sesi milik sendiri dan pahami risiko keamanan akun.
-- Perpindahan region, dedicated IP, proxy, dan tes lintas jaringan tidak dilakukan otomatis oleh paket ini. Tidak ada layanan berbayar yang ditambahkan.
-
-## Verifikasi v1.15.0
-
-Tes offline memeriksa konfigurasi retry khusus YouTube, memastikan retry platform sosial tetap utuh, memastikan HTTP 429 mengalahkan bot-check yang muncul sesudahnya, memeriksa status endpoint dan header `Retry-After`, serta menjalankan seluruh kontrak regresi yang tersedia. Tes offline tidak membuktikan YouTube akan memberikan format video dari IP Render. Docker build, tes live YouTube, unduhan MP4/MP3 nyata, dan perbandingan region tetap memerlukan deployment dan pengujian jaringan nyata.
-
----
-
+- **X:** mode Audio video tunggal menggunakan endpoint `/api/download` yang mengekstrak trek audio; jalur Carousel tetap untuk media jamak.
+- **TikTok:** preview dapat memakai stream video-only, karena beberapa format publik memisahkan trek audio dan video. Preview bisa senyap bila URL preview memang hanya video; file unduhan video tetap menggabungkan audio jika sumber menyediakannya.
+- **Pinterest:** resolver mengklasifikasikan Pin sebagai foto atau video dari metadata typed. Foto menggunakan CDN `i.pinimg.com` yang divalidasi, sedangkan video memakai URL halaman Pin melalui yt-dlp. Audio dari video diproses melalui ekstraksi trek audio.
+- **Reddit:** setelah gallery-dl gagal, API mencoba membaca halaman publik tanpa cookie dan mencari URL media Reddit yang aman. Jika Reddit meminta autentikasi atau memblokir IP server, fallback tidak dapat menjamin unduhan; Petik tidak meminta kredensial pengguna.
+- **Retry dan cache:** request website memakai `cache: no-store` dan retry terbatas untuk kegagalan sementara; tidak melakukan retry pada pembatalan pengguna.
+- **Keamanan media:** URL CDN divalidasi, redirect diperiksa per-hop, ukuran berkas dibatasi, dan file sementara dibersihkan.
 
 ## v1.24.1 — media tunggal, Carousel universal, dan audio-video
 

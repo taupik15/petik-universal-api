@@ -40,7 +40,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from yt_dlp import YoutubeDL
 
-APP_VERSION = "1.24.1"
+APP_VERSION = "1.25.0"
 MAX_GALLERY_ITEMS = max(1, min(30, int(os.getenv("MAX_GALLERY_ITEMS", "20"))))
 MAX_GALLERY_SOURCE_ITEMS = MAX_GALLERY_ITEMS * 2  # Mixed carousels can contain video entries between photos.
 MAX_GALLERY_FILE_BYTES = int(os.getenv("MAX_GALLERY_FILE_MB", "20")) * 1024 * 1024
@@ -716,7 +716,7 @@ def _bgutil_provider_status() -> dict:
         try:
             request = urllib.request.Request(
                 f"{base_url}/ping",
-                headers={"User-Agent": "Petik-Health/1.24.1"},
+                headers={"User-Agent": "Petik-Health/1.25.0"},
             )
             with urllib.request.urlopen(request, timeout=1.2) as response:
                 payload = json.loads(response.read(4096).decode("utf-8", errors="replace"))
@@ -729,7 +729,7 @@ def _bgutil_provider_status() -> dict:
         try:
             request = urllib.request.Request(
                 f"{telemetry_url}/stats",
-                headers={"User-Agent": "Petik-Health/1.24.1"},
+                headers={"User-Agent": "Petik-Health/1.25.0"},
             )
             with urllib.request.urlopen(request, timeout=0.8) as response:
                 candidate = json.loads(response.read(4096).decode("utf-8", errors="replace"))
@@ -1674,7 +1674,7 @@ def _available_options(info: dict, platform: str) -> tuple[list[dict], list[dict
     if info.get("url") and not has_video and not has_audio:
         if ext in image_extensions:
             pass
-        elif ext in video_extensions or (not ext and platform != "soundcloud"):
+        elif ext in video_extensions or (not ext and platform not in {"soundcloud", "pinterest"}):
             has_video = True
         elif ext in audio_extensions or platform == "soundcloud":
             has_audio = True
@@ -1724,7 +1724,9 @@ def _preview_url(info: dict, platform: str) -> str | None:
             continue
         vcodec, acodec = fmt.get("vcodec"), fmt.get("acodec")
         # "none" berarti pasti tidak ada; None/kosong berarti tidak dilaporkan.
-        if _is_none_codec(vcodec) or _is_none_codec(acodec):
+        # Video-only streams are valid previews (they may be silent in-browser).
+        # Do not reject them merely because the source exposes audio as a separate track.
+        if _is_none_codec(vcodec) or (_is_none_codec(acodec) and platform != "tiktok"):
             continue
         ext = str(fmt.get("ext") or "").lower()
         protocol = str(fmt.get("protocol") or "").lower()
@@ -2084,6 +2086,55 @@ def _safe_social_media_url(value: str) -> bool:
         )
     except Exception:
         return False
+
+
+PINTEREST_MEDIA_HOSTS = {"pinimg.com"}
+REDDIT_MEDIA_HOSTS = {"v.redd.it", "i.redd.it", "preview.redd.it", "external-preview.redd.it", "redditmedia.com"}
+
+
+def _safe_hosted_media_url(value: str, allowed_hosts: set[str]) -> bool:
+    try:
+        parsed = urlparse(value)
+        host = (parsed.hostname or "").lower().rstrip(".")
+        return bool(
+            parsed.scheme == "https" and host and not parsed.username and not parsed.password
+            and any(host == suffix or host.endswith("." + suffix) for suffix in allowed_hosts)
+            and (parsed.port is None or parsed.port == 443)
+        )
+    except Exception:
+        return False
+
+
+def _safe_pinterest_media_url(value: str) -> bool:
+    return _safe_hosted_media_url(value, PINTEREST_MEDIA_HOSTS)
+
+
+def _safe_reddit_media_url(value: str) -> bool:
+    return _safe_hosted_media_url(value, REDDIT_MEDIA_HOSTS)
+
+
+@contextmanager
+def _safe_hosted_media_stream(client: httpx.Client, url: str, validator):
+    """Stream approved public CDN URLs and validate every redirect target."""
+    current = url
+    for _ in range(5):
+        if not validator(current):
+            raise RuntimeError("Alamat CDN media tidak lolos pemeriksaan keamanan.")
+        with client.stream("GET", current) as response:
+            if response.status_code in (301, 302, 303, 307, 308):
+                location = response.headers.get("location")
+                if not location:
+                    raise RuntimeError("CDN mengirim pengalihan tanpa alamat tujuan.")
+                target = urljoin(current, location)
+                if not validator(target):
+                    raise RuntimeError("Pengalihan CDN ke host di luar daftar aman ditolak.")
+                current = target
+                continue
+            if not validator(str(response.url)):
+                raise RuntimeError("Host CDN tujuan tidak termasuk daftar aman.")
+            yield response
+            return
+    raise RuntimeError("Terlalu banyak pengalihan dari CDN media.")
 
 
 def _instagram_shortcode_to_media_id(shortcode: str) -> str:
@@ -3327,7 +3378,10 @@ def _download_meta_media_items(url: str, platform: str, items: list[dict], indic
     downloaded: list[Path] = []
     failures: list[dict] = []
     total_bytes = 0
-    referer = "https://www.threads.net/" if platform == "threads" else "https://www.instagram.com/" if platform == "instagram" else "https://www.facebook.com/"
+    referer = ("https://www.threads.net/" if platform == "threads" else
+               "https://www.instagram.com/" if platform == "instagram" else
+               "https://www.facebook.com/" if platform == "facebook" else
+               "https://www.pinterest.com/" if platform == "pinterest" else "https://www.reddit.com/")
     headers = {
         "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Version/17.0 Mobile/15E148 Safari/604.1",
         "Referer": referer, "Accept": "*/*",
@@ -3367,12 +3421,21 @@ def _download_meta_media_items(url: str, platform: str, items: list[dict], indic
                         if source.parent != job_dir:
                             shutil.rmtree(source.parent, ignore_errors=True)
                         continue
-                    is_safe = _safe_threads_media_url(media_url) if platform == "threads" else _safe_social_media_url(media_url)
+                    validator = (_safe_threads_media_url if platform == "threads" else
+                                 _safe_pinterest_media_url if platform == "pinterest" else
+                                 _safe_reddit_media_url if platform == "reddit" else _safe_social_media_url)
+                    is_safe = validator(media_url)
                     if not is_safe:
                         raise RuntimeError("Alamat CDN media tidak lolos pemeriksaan keamanan.")
                     first_bytes = bytearray()
                     item_bytes = 0
-                    with (stream_context(client, media_url, media=True) if platform == "threads" else stream_context(client, media_url)) as response:
+                    if platform == "threads":
+                        stream = _safe_threads_stream(client, media_url, media=True)
+                    elif platform in {"pinterest", "reddit"}:
+                        stream = _safe_hosted_media_stream(client, media_url, validator)
+                    else:
+                        stream = stream_context(client, media_url)
+                    with stream as response:
                         if not response.is_success:
                             raise RuntimeError(f"CDN media gagal diakses (HTTP {response.status_code}).")
                         content_type = (response.headers.get("content-type") or "").split(";", 1)[0].lower()
@@ -3512,6 +3575,90 @@ def _ytdlp_gallery_video_items(info: dict | None, source_index_offset: int = 0, 
     return [item for item in _ytdlp_gallery_media_items(info, platform, source_index_offset) if item.get("type") == "video"]
 
 
+def _download_pinterest_media_items(url: str, items: list[dict], indices: list[int]) -> tuple[Path, list[Path], list[dict]]:
+    """Download Pinterest Pin photos from pinimg CDN and videos via yt-dlp page extraction."""
+    if not indices or len(indices) > MAX_GALLERY_ITEMS:
+        raise ValueError(f"Pilih 1 sampai {MAX_GALLERY_ITEMS} media.")
+    chosen = [item for item in items if int(item.get("id") or 0) in set(indices)]
+    if len(chosen) != len(indices):
+        raise RuntimeError("Media Pinterest tidak cocok dengan hasil pemeriksaan. Ambil ulang tautannya.")
+    job_dir = Path(tempfile.mkdtemp(prefix="pinterest-media-", dir=TEMP_ROOT))
+    downloaded: list[Path] = []
+    failures: list[dict] = []
+    total_bytes = 0
+    try:
+        with httpx.Client(timeout=httpx.Timeout(45.0, connect=12.0), follow_redirects=False,
+                          headers={"User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Version/17.0 Mobile/15E148 Safari/604.1",
+                                   "Referer": "https://www.pinterest.com/", "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8"}) as client:
+            for position, item in enumerate(chosen, 1):
+                media_type = item.get("type") or "photo"
+                source: Path | None = None
+                try:
+                    if media_type == "video":
+                        page = item.get("downloadUrl") or url
+                        page, page_platform = _normalise_and_validate(str(page))
+                        if page_platform != "pinterest":
+                            raise RuntimeError("URL halaman Pin tidak valid.")
+                        source, filename, _ = _download_media(page, "video", "max", output_format="original")
+                        suffix = Path(filename or source.name).suffix.lower() or ".mp4"
+                        target = job_dir / f"video-{position:03d}{suffix}"
+                        size = source.stat().st_size
+                        if size <= 0 or size > MAX_GALLERY_VIDEO_BYTES or total_bytes + size > MAX_GALLERY_TOTAL_BYTES:
+                            raise RuntimeError("Ukuran video Pinterest berada di luar batas Petik.")
+                        shutil.copy2(source, target)
+                        downloaded.append(target)
+                        total_bytes += size
+                        source.unlink(missing_ok=True)
+                        if source.parent != job_dir:
+                            shutil.rmtree(source.parent, ignore_errors=True)
+                        continue
+                    if media_type != "photo":
+                        raise RuntimeError("Jenis media Pin tidak didukung.")
+                    media_url = str(item.get("url") or "")
+                    if not _safe_pinterest_media_url(media_url):
+                        raise RuntimeError("URL gambar Pinterest bukan CDN publik yang diizinkan.")
+                    suffix = "." + str(item.get("extension") or _image_extension_from_url(media_url) or ".jpg").lstrip(".")
+                    target = job_dir / f"foto-{position:03d}{suffix}"
+                    first = bytearray()
+                    written = 0
+                    with _safe_hosted_media_stream(client, media_url, _safe_pinterest_media_url) as response:
+                        if not response.is_success:
+                            raise RuntimeError(f"CDN gambar Pinterest gagal (HTTP {response.status_code}).")
+                        content_type = (response.headers.get("content-type") or "").split(";", 1)[0].lower()
+                        with target.open("wb") as out:
+                            for chunk in response.iter_bytes():
+                                written += len(chunk)
+                                if written > MAX_GALLERY_FILE_BYTES or total_bytes + written > MAX_GALLERY_TOTAL_BYTES:
+                                    raise RuntimeError("Ukuran foto Pinterest melebihi batas Petik.")
+                                if len(first) < 32:
+                                    first.extend(chunk[:32-len(first)])
+                                out.write(chunk)
+                    if not content_type.startswith("image/") or not _looks_like_image(bytes(first), content_type):
+                        raise RuntimeError("URL Pin tidak mengembalikan berkas gambar yang valid.")
+                    if not written:
+                        raise RuntimeError("CDN Pinterest mengirim foto kosong.")
+                    ext = _extension_from_mime(content_type) or suffix.lstrip(".")
+                    if target.suffix.lower() != f".{ext}":
+                        corrected = target.with_suffix(f".{ext}")
+                        target.replace(corrected)
+                        target = corrected
+                    total_bytes += written
+                    downloaded.append(target)
+                except Exception as exc:
+                    if source is not None:
+                        source.unlink(missing_ok=True)
+                        if source.parent != job_dir:
+                            shutil.rmtree(source.parent, ignore_errors=True)
+                    failures.append({"id": item.get("id"), "type": media_type, "message": str(exc)[:180]})
+        if not downloaded:
+            detail = failures[0]["message"] if failures else "Tidak ada media Pinterest yang berhasil diunduh."
+            raise RuntimeError(detail)
+        return job_dir, downloaded, failures
+    except Exception:
+        shutil.rmtree(job_dir, ignore_errors=True)
+        raise
+
+
 def _download_ytdlp_gallery_items(url: str, platform: str, items: list[dict], indices: list[int], payload: dict | None = None) -> tuple[Path, list[Path], list[dict]]:
     """Download each selected playlist item through yt-dlp (video + audio merge)."""
     if not indices or len(indices) > MAX_GALLERY_ITEMS:
@@ -3604,6 +3751,219 @@ def _ytdlp_primary_video_item(info: dict | None, source_index: int = 999, platfo
     return item
 
 
+def _pinterest_media_items(url: str, info: dict | None) -> list[dict]:
+    """Resolve Pinterest Pins using gallery-dl first and yt-dlp metadata as a typed fallback."""
+    items = _gallery_list_media(url, "pinterest")
+    if not isinstance(info, dict):
+        return _normalise_media_items(items)
+
+    page_url = info.get("webpage_url") or info.get("original_url") or url
+    try:
+        page_url, page_platform = _normalise_and_validate(str(page_url))
+        if page_platform != "pinterest":
+            page_url = url
+    except Exception:
+        page_url = url
+
+    # Preserve an ordered gallery when the Pin really contains multiple entries.
+    # A lone gallery-dl thumbnail on a video Pin is not treated as a second photo.
+    if len(items) > 1:
+        for item in items:
+            if item.get("type") == "video":
+                item.setdefault("downloadUrl", page_url)
+                item.setdefault("downloadMethod", "yt-dlp")
+        return _normalise_media_items(items)
+
+    formats = _media_formats(info)
+    has_video_format = any(
+        isinstance(fmt, dict) and _codec_present(fmt.get("vcodec"))
+        and (_safe_preview_url(fmt.get("url")) or fmt.get("manifest_url"))
+        for fmt in formats
+    )
+    direct_video = _preview_url(info, "pinterest")
+    root_url = info.get("url") if isinstance(info.get("url"), str) else ""
+    if not direct_video and _is_direct_video_url(root_url):
+        direct_video = _safe_preview_url(root_url)
+    info_ext = str(info.get("ext") or Path(urlparse(root_url).path).suffix.lstrip(".") or "").lower()
+    if has_video_format or direct_video or info_ext in {item.lstrip(".") for item in DIRECT_VIDEO_EXTENSIONS}:
+        direct_video = direct_video or next((
+            _safe_preview_url(fmt.get("url")) for fmt in formats
+            if isinstance(fmt, dict) and _codec_present(fmt.get("vcodec")) and _safe_preview_url(fmt.get("url"))
+        ), None)
+        if direct_video:
+            # A Pin video thumbnail is not a separate photo attachment.
+            video = {
+                "id": 1, "sourceIndex": 1, "type": "video", "kind": "video",
+                "url": direct_video, "directUrl": direct_video, "downloadUrl": page_url,
+                "downloadMethod": "yt-dlp", "thumbnail": _safe_preview_url(info.get("thumbnail")),
+                "extension": _video_extension_from_url(direct_video).lstrip(".") if _video_extension_from_url(direct_video) else "mp4",
+                "filename": "video-001.mp4", "label": "Video 1", "duration": info.get("duration"),
+            }
+            return _normalise_media_items([video])
+
+    # Photo Pins often have no formats array: yt-dlp exposes the original image
+    # in `url` or only in its ranked thumbnail list. Never infer video from an
+    # unknown extension on Pinterest.
+    image_candidates: list[str] = []
+    if root_url and (_image_extension_from_url(root_url) or info_ext in {x.lstrip(".") for x in IMAGE_EXTENSIONS}):
+        image_candidates.append(root_url)
+    thumbnails = info.get("thumbnails") if isinstance(info.get("thumbnails"), list) else []
+    thumbnails = sorted(
+        (item for item in thumbnails if isinstance(item, dict) and isinstance(item.get("url"), str)),
+        key=lambda item: int(item.get("width") or 0) * int(item.get("height") or 0), reverse=True,
+    )
+    image_candidates.extend(item["url"] for item in thumbnails)
+    if info.get("thumbnail"):
+        image_candidates.append(str(info["thumbnail"]))
+
+    photos = []
+    for candidate in image_candidates:
+        ext = _image_extension_from_url(candidate)
+        if ext and _safe_pinterest_media_url(candidate):
+            photos.append({
+                "id": 1, "sourceIndex": 1, "type": "photo", "kind": "image",
+                "url": candidate, "directUrl": candidate, "downloadMethod": "direct",
+                "thumbnail": candidate, "extension": ext.lstrip("."),
+                "filename": f"foto-001{ext}", "label": "Foto 1",
+            })
+            break
+
+    # If gallery-dl found a real ordered album, retain it. If it returned only a
+    # profile/cover thumbnail on a video Pin, the video branch above won earlier.
+    if items:
+        for item in items:
+            if item.get("type") == "video":
+                item.setdefault("downloadUrl", page_url)
+                item.setdefault("downloadMethod", "yt-dlp")
+        return _normalise_media_items(items)
+    return _normalise_media_items(photos)
+
+
+def _reddit_public_page(url: str) -> tuple[str, str]:
+    """Fetch a public Reddit page without login/cookies, manually validating redirects."""
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "Accept": "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    current = url
+    if HAS_CURL_CFFI and curl_requests is not None:
+        session = curl_requests.Session(impersonate="chrome")
+        try:
+            for _ in range(6):
+                parsed = urlparse(current)
+                host = (parsed.hostname or "").lower()
+                if parsed.scheme != "https" or not (host == "reddit.com" or host.endswith(".reddit.com") or host == "redd.it"):
+                    raise RuntimeError("Pengalihan Reddit ke host di luar Reddit ditolak.")
+                response = session.get(current, headers=headers, timeout=18, allow_redirects=False)
+                if response.status_code in (301, 302, 303, 307, 308):
+                    location = response.headers.get("location")
+                    if not location:
+                        break
+                    current = urljoin(current, location)
+                    continue
+                if response.status_code != 200:
+                    break
+                return current, str(response.text or "")
+        finally:
+            session.close()
+    else:
+        with httpx.Client(timeout=httpx.Timeout(18.0, connect=8.0), follow_redirects=False, headers=headers) as client:
+            for _ in range(6):
+                parsed = urlparse(current)
+                host = (parsed.hostname or "").lower()
+                if parsed.scheme != "https" or not (host == "reddit.com" or host.endswith(".reddit.com") or host == "redd.it"):
+                    raise RuntimeError("Pengalihan Reddit ke host di luar Reddit ditolak.")
+                response = client.get(current)
+                if response.status_code in (301, 302, 303, 307, 308):
+                    location = response.headers.get("location")
+                    if not location:
+                        break
+                    current = urljoin(current, location)
+                    continue
+                if response.status_code != 200:
+                    break
+                return current, response.text
+    return current, ""
+
+
+def _reddit_public_media_items_from_html(page_html: str, page_url: str) -> list[dict]:
+    """Extract only post media links from the requested Reddit page metadata/JSON."""
+    if not page_html:
+        return []
+    text = html_lib.unescape(page_html).replace(r"\/", "/").replace(r"\u0026", "&").replace(r"\u003d", "=")
+    video_urls: list[str] = []
+    image_urls: list[str] = []
+    for tag in re.findall(r"<meta\b[^>]*>", text, re.I):
+        prop = re.search(r"\b(?:property|name)\s*=\s*([\"'])(.*?)\1", tag, re.I)
+        content = re.search(r"\bcontent\s*=\s*([\"'])(.*?)\1", tag, re.I)
+        if not prop or not content:
+            continue
+        key = prop.group(2).lower()
+        value = html_lib.unescape(content.group(2)).replace("&amp;", "&")
+        if key in {"og:video", "og:video:url", "og:video:secure_url", "twitter:player:stream"}:
+            video_urls.append(value)
+        elif key in {"og:image", "og:image:url", "twitter:image"}:
+            image_urls.append(value)
+    for raw in re.findall(r'"(?:fallback_url|dash_url|hls_url|scrubber_media_url)"\s*:\s*"((?:\\.|[^"\\])*)"', text):
+        try:
+            value = json.loads('"' + raw + '"')
+        except Exception:
+            value = raw.replace(r"\/", "/").replace(r"\u0026", "&")
+        if value:
+            video_urls.append(value)
+    for raw in re.findall(r'https?[^\s"<>\\]+', text):
+        value = raw.replace(r"\/", "/").replace(r"\u0026", "&").replace("&amp;", "&")
+        host = (urlparse(value).hostname or "").lower()
+        if host == "v.redd.it" and (_video_extension_from_url(value) or "DASH_" in value or "HLSPlaylist" in value):
+            video_urls.append(value)
+        elif host in {"i.redd.it", "preview.redd.it", "external-preview.redd.it"} and _image_extension_from_url(value):
+            image_urls.append(value)
+    items: list[dict] = []
+    seen: set[str] = set()
+    # Prefer a direct MP4 fallback over adaptive manifests: it is anonymous and
+    # can be streamed by the browser/API without requiring Reddit session cookies.
+    video_urls.sort(key=lambda value: (0 if re.search(r"DASH_\d+\.mp4", value, re.I) or _video_extension_from_url(value) == ".mp4" else 1))
+    for value in video_urls:
+        value = value.replace("\\u0026", "&").replace("&amp;", "&")
+        if not _safe_reddit_media_url(value) or not (_video_extension_from_url(value) or "DASH_" in value):
+            continue
+        key = _media_url_key(value)
+        if key in seen:
+            continue
+        seen.add(key)
+        ext = _video_extension_from_url(value) or ".mp4"
+        items.append({"id": len(items) + 1, "sourceIndex": len(items) + 1, "type": "video", "kind": "video",
+                      "url": value, "directUrl": value, "downloadMethod": "direct", "extension": ext.lstrip("."),
+                      "filename": f"video-{len(items)+1:03d}{ext}", "label": f"Video {len(items)+1}"})
+        break
+    for value in ([] if any(item.get("type") == "video" for item in items) else image_urls):
+        if not _safe_reddit_media_url(value):
+            continue
+        ext = _image_extension_from_url(value)
+        if not ext:
+            continue
+        key = _media_url_key(value)
+        if key in seen:
+            continue
+        seen.add(key)
+        items.append({"id": len(items)+1, "sourceIndex": len(items)+1, "type": "photo", "kind": "image",
+                      "url": value, "directUrl": value, "downloadMethod": "direct", "thumbnail": value,
+                      "extension": ext.lstrip("."), "filename": f"foto-{len(items)+1:03d}{ext}", "label": f"Foto {len(items)+1}"})
+        if len(items) >= MAX_GALLERY_ITEMS:
+            break
+    return _normalise_media_items(items)
+
+
+def _reddit_public_media_items(url: str) -> list[dict]:
+    try:
+        final_url, page_html = _reddit_public_page(url)
+        return _reddit_public_media_items_from_html(page_html, final_url)
+    except Exception as exc:
+        print(f"[reddit-public-fallback] {str(exc)[:180]}")
+        return []
+
+
 def _gallery_media_for_post(url: str, platform: str, info: dict | None) -> list[dict]:
     """Collect mixed media from platform-specific public resolvers and gallery-dl."""
     items: list[dict] = []
@@ -3623,8 +3983,12 @@ def _gallery_media_for_post(url: str, platform: str, info: dict | None) -> list[
                 item.setdefault("type", "photo")
                 item.setdefault("sourceIndex", item.get("id"))
                 items.append(item)
-    elif platform in GALLERY_PLATFORMS:
+    elif platform == "pinterest":
+        items.extend(_pinterest_media_items(url, info))
+    elif platform == "reddit":
         items.extend(_gallery_list_media(url, platform))
+        if not items:
+            items.extend(_reddit_public_media_items(url))
     # Add playlist items only when the platform extractor returned a validated
     # page URL for each entry. yt-dlp then merges separate audio/video streams.
     if platform not in GALLERY_PLATFORMS and not any(item.get("type") in {"video", "audio"} for item in items):
@@ -3921,6 +4285,11 @@ def _download_media_impl(url: str, mode: str, quality: str, reuse_info: dict | N
             if not candidates:
                 raise RuntimeError("Extractor membaca tautan, tetapi berkas media tidak terbentuk.")
             file_path = max(candidates, key=lambda path: path.stat().st_size)
+            if mode == "audio" and file_path.suffix.lower() in VIDEO_EXTENSIONS:
+                # Several social extractors (notably Pinterest/X) expose one
+                # muxed video URL instead of a distinct audio-only format.
+                # Extract its real audio stream before validating the result.
+                file_path = _extract_audio_from_video_file(file_path)
             if mode == "audio" and (output_format != "original" or audio_quality != "best"):
                 file_path = _transcode_media_file(
                     file_path, "audio",
@@ -4023,6 +4392,8 @@ def _extract_error(exc: Exception, platform: str):
     original = str(exc)[:500] or "Media tidak tersedia."
     lowered = original.lower()
     code = "error.api.content.video.unavailable"
+    if platform == "reddit" and ("account authentication is required" in lowered or "login required" in lowered):
+        return _error("error.api.reddit.public_access", "Reddit meminta autentikasi dari alamat server Petik. Petik sudah mencoba jalur publik tanpa cookie; postingan ini belum bisa diekstrak secara anonim dari server. Tidak perlu memasukkan password atau cookie akun.", 502, platform)
     status_code = 502
     response_headers = None
     if "there is no video in this post" in lowered or "no video in this post" in lowered:
@@ -4114,7 +4485,7 @@ def server_info(request: Request):
     if SERVICE_ROLE != "social":
         features.append("youtube-po-token-provider")
     if SERVICE_ROLE != "youtube":
-        features += ["mixed-media-gallery", "single-media-actions", "multi-media-selection", "mixed-media-zip-download", "threads-public-photo-video-gallery", "audio-video-mux-preservation", "multi-format-per-media-type", "single-video-audio-extraction", "carousel-audio-mode"]
+        features += ["mixed-media-gallery", "single-media-actions", "multi-media-selection", "mixed-media-zip-download", "threads-public-photo-video-gallery", "audio-video-mux-preservation", "multi-format-per-media-type", "single-video-audio-extraction", "carousel-audio-mode", "pinterest-photo-video-resolver", "reddit-public-html-fallback", "tiktok-video-only-preview", "x-single-video-audio"]
     features.append("temporary-tunnel")
     return {
         "cobalt": {
@@ -4341,6 +4712,11 @@ def health():
         "mixedMediaAvailable": True,
         "socialPublicFallbackAvailable": HAS_CURL_CFFI,
         "instagramPublicFallbackAvailable": HAS_CURL_CFFI,
+        "pinterestMediaResolver": "gallery-dl+yt-dlp-typed-pinimg-direct",
+        "redditPublicMediaResolver": "gallery-dl+anonymous-page-html+reddit-cdn",
+        "tiktokVideoOnlyPreview": True,
+        "singleVideoAudioExtraction": True,
+        "carouselAudioMode": True,
         "maxGalleryItems": MAX_GALLERY_ITEMS,
         "maxGalleryFileMB": MAX_GALLERY_FILE_BYTES // (1024 * 1024),
         "maxGalleryVideoMB": MAX_GALLERY_VIDEO_BYTES // (1024 * 1024),
@@ -4462,7 +4838,7 @@ def youtube_network_diagnostics(request: Request):
         try:
             req = urllib.request.Request(
                 target,
-                headers={"User-Agent": "Mozilla/5.0 Petik-Network-Diagnostic/1.24.1", "Accept": "*/*"},
+                headers={"User-Agent": "Mozilla/5.0 Petik-Network-Diagnostic/1.25.0", "Accept": "*/*"},
                 method="GET",
             )
             with urllib.request.urlopen(req, timeout=8) as response:
@@ -4565,6 +4941,26 @@ def download_gallery(payload: dict, request: Request):
                     raise RuntimeError(
                         f"Unduhan media langsung gagal ({str(direct_error)[:140]}). Fallback gallery-dl juga gagal ({str(fallback_error)[:140]})."
                     ) from fallback_error
+        elif platform == "pinterest":
+            try:
+                info = _extract_info(url)
+            except Exception:
+                info = None
+            items = _gallery_media_for_post(url, platform, info)
+            if not items:
+                raise RuntimeError("Pinterest tidak mengembalikan URL foto/video publik yang dapat diverifikasi.")
+            job_dir, files, failures = _download_pinterest_media_items(url, items, raw_indices)
+        elif platform == "reddit":
+            gallery_items = _gallery_list_media(url, platform)
+            if gallery_items:
+                source_indices = _gallery_source_indices(gallery_items, raw_indices)
+                job_dir, files = _download_gallery_files(url, source_indices)
+                failures = _gallery_download_failures(gallery_items, raw_indices, source_indices, files)
+            else:
+                items = _reddit_public_media_items(url)
+                if not items:
+                    raise RuntimeError("Reddit membatasi metadata/media untuk akses anonim. Petik tidak meminta cookie atau login; coba lagi nanti jika halaman publik dapat diakses server.")
+                job_dir, files, failures = _download_meta_media_items(url, platform, items, raw_indices, settings=payload)
         elif platform in GALLERY_PLATFORMS:
             items = _gallery_list_media(url, platform)
             if not items:
