@@ -63,7 +63,7 @@ def test_health_endpoint_and_version():
     response = client.get("/health")
     assert response.status_code == 200
     assert response.json()["status"] == "healthy"
-    assert response.json()["version"] == "1.29.0"
+    assert response.json()["version"] == "1.30.0"
     limits = response.json()["downloadLimits"]
     assert limits["maxFileMB"] == api.MAX_FILE_MB
     assert limits["maxDurationSeconds"] == api.MAX_DURATION_SECONDS
@@ -1143,7 +1143,7 @@ def test_instagram_public_fallback_uses_anonymous_graphql_session(monkeypatch):
 
 def test_health_reports_gallery_and_public_fallback_capabilities():
     body = client.get("/health").json()
-    assert body["version"] == "1.29.0"
+    assert body["version"] == "1.30.0"
     assert body["youtubeClientFallbacks"] in (
         ["tv_samsung", "visionos", "web", "web_embedded"],
         ["tv_samsung", "visionos", "web", "mweb", "web_embedded"],
@@ -1865,7 +1865,7 @@ def test_bgutil_provider_status_rejects_version_mismatch(monkeypatch):
 
 def test_health_exposes_v111_youtube_diagnostics_without_sensitive_fields():
     payload = client.get("/health").json()
-    assert payload["version"] == "1.29.0"
+    assert payload["version"] == "1.30.0"
     assert "youtubePoTokenTelemetryAvailable" in payload
     assert payload["youtubeForceIPv4"] is True
     assert payload["youtubeWpc"]["runtimeEnabled"] is False
@@ -2781,7 +2781,7 @@ def test_role_limits_keep_youtube_and_social_separate():
     social = api._role_limits("social", {})
     assert youtube["max_file_mb"] == 512
     assert youtube["max_duration_seconds"] == 7200
-    assert youtube["max_concurrent_downloads"] == 1
+    assert youtube["max_concurrent_downloads"] == 2
     assert youtube["transcode_timeout_seconds"] == 900
     assert social["max_file_mb"] == 140
     assert social["max_duration_seconds"] == 3600
@@ -3632,7 +3632,7 @@ def test_single_video_audio_download_extracts_track_when_ytdlp_returns_muxed_vid
 
 def test_health_reports_x_tiktok_reddit_and_pinterest_resolvers():
     body = client.get("/health").json()
-    assert body["version"] == "1.29.0"
+    assert body["version"] == "1.30.0"
     assert body["pinterestMediaResolver"] == "gallery-dl+yt-dlp+pin-resource+embedded-redux+pinimg-direct"
     assert body["redditPublicMediaResolver"] == "gallery-dl+anonymous-page-html+old-reddit-html-best-effort+shreddit-player+post-json-best-effort+reddit-cdn"
     assert body["redditPublicDiagnostics"]["lastOutcome"] in {"not-run", "page_received", "no_media"}
