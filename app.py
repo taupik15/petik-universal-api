@@ -1,39 +1,141 @@
 from __future__ import annotations
 
 import os
+import copy
+import base64
+import binascii
+import ipaddress
 import re
+import json
+import logging
+import math
+import html as html_lib
 import shutil
 import secrets
+import signal
+import calendar
+import subprocess
 import tempfile
 import threading
 import time
+import zipfile
 import urllib.error
 import urllib.request
+import urllib.parse
+from contextlib import contextmanager
 from collections import defaultdict, deque
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import urlparse, unquote, parse_qs, urljoin
+
+import httpx
+
+try:
+    from curl_cffi import requests as curl_requests
+    HAS_CURL_CFFI = True
+except ImportError:
+    curl_requests = None
+    HAS_CURL_CFFI = False
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from yt_dlp import YoutubeDL
 
-APP_VERSION = "1.4.0"
-MAX_FILE_BYTES = int(os.getenv("MAX_FILE_MB", "140")) * 1024 * 1024
+APP_VERSION = "1.29.0"
+MAX_GALLERY_ITEMS = max(1, min(30, int(os.getenv("MAX_GALLERY_ITEMS", "20"))))
+MAX_GALLERY_SOURCE_ITEMS = MAX_GALLERY_ITEMS * 2  # Mixed carousels can contain video entries between photos.
+MAX_GALLERY_FILE_BYTES = int(os.getenv("MAX_GALLERY_FILE_MB", "20")) * 1024 * 1024
+MAX_GALLERY_TOTAL_BYTES = int(os.getenv("MAX_GALLERY_TOTAL_MB", "300")) * 1024 * 1024
+MAX_GALLERY_VIDEO_BYTES = int(os.getenv("MAX_GALLERY_VIDEO_MB", "140")) * 1024 * 1024
+GALLERY_PLATFORMS = {"instagram", "facebook", "twitter", "pinterest", "reddit"}
+THREADS_PAGE_HOSTS = {"threads.net", "threads.com"}
+THREADS_MEDIA_SUFFIXES = (".cdninstagram.com", ".fbcdn.net", ".threads.net", ".threads.com", ".fbsbx.com")
+SOCIAL_MEDIA_SUFFIXES = (".cdninstagram.com", ".fbcdn.net", ".fbsbx.com")
+INSTAGRAM_GRAPHQL_DOC_ID = "27130156389949648"  # Current public post query used by yt-dlp InstagramIE
+THREADS_MAX_PAGE_BYTES = 3 * 1024 * 1024
+THREADS_CRAWLER_UA = "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)"
+IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif", ".heic"}
+AUDIO_EXTENSIONS = {".mp3", ".m4a", ".aac", ".wav", ".flac", ".ogg", ".opus", ".weba", ".wma"}
 FILE_TTL_SECONDS = int(os.getenv("FILE_TTL_SECONDS", "1800"))
-MAX_DURATION_SECONDS = int(os.getenv("MAX_DURATION_SECONDS", "3600"))
-MAX_CONCURRENT = max(1, int(os.getenv("MAX_CONCURRENT_DOWNLOADS", "1")))
-RATE_LIMIT_COUNT = max(1, int(os.getenv("RATE_LIMIT_COUNT", "20")))
+RATE_LIMIT_COUNT = max(1, int(os.getenv("RATE_LIMIT_COUNT", "40")))
 RATE_LIMIT_WINDOW = max(60, int(os.getenv("RATE_LIMIT_WINDOW_SECONDS", "300")))
 PREVIEW_MAX_CONCURRENT = max(2, int(os.getenv("PREVIEW_MAX_CONCURRENT", "6")))
 PREVIEW_RATE_COUNT = max(30, int(os.getenv("PREVIEW_RATE_COUNT", "240")))
 TEMP_ROOT = Path(os.getenv("TEMP_DIR", "/tmp/petik-media"))
 TEMP_ROOT.mkdir(parents=True, exist_ok=True)
 
-SERVICES = [
+ALL_SERVICES = [
     "youtube", "instagram", "facebook", "tiktok", "twitter",
     "reddit", "vimeo", "pinterest", "soundcloud", "telegram", "threads", "snapchat",
+    "dailymotion", "linkedin", "spotify", "applemusic",
 ]
+
+
+def _service_role() -> str:
+    """Peran instans ini: "youtube" (hanya YouTube), "social" (semua kecuali
+    YouTube) atau "all" (semua, perilaku lama).
+
+    Dibaca dari PETIK_ROLE. Bila kosong, nama service Render yang memuat "yt"
+    atau "youtube" otomatis menjadi peran youtube; selain itu "all".
+    """
+    raw = (os.getenv("PETIK_ROLE") or "").strip().lower()
+    aliases = {"youtube": "youtube", "yt": "youtube", "social": "social", "sosmed": "social", "all": "all", "full": "all"}
+    if raw in aliases:
+        return aliases[raw]
+    name = (os.getenv("RENDER_SERVICE_NAME") or "").strip().lower()
+    if "youtube" in name or "yt" in name:
+        return "youtube"
+    return "all"
+
+
+SERVICE_ROLE = _service_role()
+if SERVICE_ROLE == "youtube":
+    SERVICES = ["youtube"]
+elif SERVICE_ROLE == "social":
+    SERVICES = [item for item in ALL_SERVICES if item != "youtube"]
+else:
+    SERVICES = list(ALL_SERVICES)
+
+
+def _role_limits(role: str, environ: dict[str, str] | None = None) -> dict[str, int]:
+    """Return isolated limits. Role-specific settings always win over legacy shared vars."""
+    env = os.environ if environ is None else environ
+    if role == "youtube":
+        return {
+            "max_file_mb": _read_env_int(env, "YOUTUBE_MAX_FILE_MB", 512, 1, 8192),
+            "max_duration_seconds": _read_env_int(env, "YOUTUBE_MAX_DURATION_SECONDS", 7200, 60, 43200),
+            "max_concurrent_downloads": _read_env_int(env, "YOUTUBE_MAX_CONCURRENT_DOWNLOADS", 1, 1, 4),
+            "transcode_timeout_seconds": _read_env_int(env, "YOUTUBE_TRANSCODE_TIMEOUT_SECONDS", 900, 60, 3600),
+        }
+    if role == "social":
+        return {
+            "max_file_mb": _read_env_int(env, "SOCIAL_MAX_FILE_MB", 140, 1, 4096),
+            "max_duration_seconds": _read_env_int(env, "SOCIAL_MAX_DURATION_SECONDS", 3600, 60, 43200),
+            "max_concurrent_downloads": _read_env_int(env, "SOCIAL_MAX_CONCURRENT_DOWNLOADS", 2, 1, 4),
+            "transcode_timeout_seconds": _read_env_int(env, "SOCIAL_TRANSCODE_TIMEOUT_SECONDS", 240, 60, 1800),
+        }
+    return {
+        "max_file_mb": _read_env_int(env, "MAX_FILE_MB", 140, 1, 8192),
+        "max_duration_seconds": _read_env_int(env, "MAX_DURATION_SECONDS", 3600, 60, 43200),
+        "max_concurrent_downloads": _read_env_int(env, "MAX_CONCURRENT_DOWNLOADS", 2, 1, 4),
+        "transcode_timeout_seconds": _read_env_int(env, "TRANSCODE_TIMEOUT_SECONDS", 240, 60, 3600),
+    }
+
+
+def _read_env_int(env: dict[str, str], name: str, default: int, minimum: int, maximum: int) -> int:
+    try:
+        value = int(str(env.get(name, default)).strip())
+    except (TypeError, ValueError):
+        value = default
+    return max(minimum, min(maximum, value))
+
+
+_ACTIVE_LIMITS = _role_limits(SERVICE_ROLE)
+MAX_FILE_MB = _ACTIVE_LIMITS["max_file_mb"]
+MAX_FILE_BYTES = MAX_FILE_MB * 1024 * 1024
+MAX_DURATION_SECONDS = _ACTIVE_LIMITS["max_duration_seconds"]
+MAX_CONCURRENT = _ACTIVE_LIMITS["max_concurrent_downloads"]
+TRANSCODE_TIMEOUT_SECONDS = _ACTIVE_LIMITS["transcode_timeout_seconds"]
 
 HOSTS = {
     "youtube.com", "youtu.be", "youtube-nocookie.com",
@@ -48,6 +150,8 @@ HOSTS = {
     "t.me", "telegram.me",
     "threads.net", "threads.com",
     "snapchat.com",
+    "dailymotion.com", "dai.ly",
+    "linkedin.com", "spotify.com", "spotify.link", "music.apple.com", "itunes.apple.com", "apple.co",
 }
 
 app = FastAPI(title="Petik Universal Extractor API", version=APP_VERSION)
@@ -62,7 +166,7 @@ app.add_middleware(
     allow_credentials=False,
     allow_methods=["GET", "POST", "OPTIONS"],
     allow_headers=["*"],
-    expose_headers=["Content-Disposition", "Content-Length", "Accept-Ranges"],
+    expose_headers=["Content-Disposition", "Content-Length", "Accept-Ranges", "Retry-After"],
 )
 
 download_slots = threading.BoundedSemaphore(MAX_CONCURRENT)
@@ -76,9 +180,411 @@ rate_events: dict[str, deque[float]] = defaultdict(deque)
 state_lock = threading.Lock()
 preview_cache: dict[str, tuple[str, dict, float]] = {}
 
+# Reddit diagnostics retain only coarse status metadata (never URLs, cookies, or media tokens).
+REDDIT_PUBLIC_DIAGNOSTICS: dict[str, object] = {
+    "lastOutcome": "not-run", "lastHttpStatus": None, "lastStage": "not-started",
+    "lastContentType": None, "lastBlockType": None, "updatedAt": None,
+}
+
+def _set_reddit_public_diagnostics(**values) -> None:
+    allowed = {"lastOutcome", "lastHttpStatus", "lastStage", "lastContentType", "lastBlockType"}
+    for key, value in values.items():
+        if key not in allowed:
+            continue
+        if key == "lastContentType" and isinstance(value, str):
+            value = value.split(";", 1)[0][:80].lower()
+        if key == "lastBlockType" and isinstance(value, str):
+            value = value[:50]
+        REDDIT_PUBLIC_DIAGNOSTICS[key] = value
+    REDDIT_PUBLIC_DIAGNOSTICS["updatedAt"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+# Only safe, non-sensitive YouTube diagnostics are retained in memory. Never
+# store source URLs, cookies, visitor data, PO Tokens, or signed media URLs.
+# yt-dlp 2026.11.23's maintained anonymous defaults are tv_samsung + visionos.
+# "default" delegates that set to yt-dlp so it can evolve with upstream releases.
+# mweb remains an explicit PO-token route when BgUtils/WPC is ready.
+YOUTUBE_CLIENTS_WITH_PROVIDER = ("mweb",)
+YOUTUBE_CLIENT_FALLBACKS = ("tv_samsung", "visionos", "web", "mweb", "web_embedded")
+YOUTUBE_EXTRA_CLIENT_ALLOWLIST = {
+    "tv_samsung", "visionos", "ios_producer", "web_safari", "tv_downgraded", "tv_simply"
+}
+def _bounded_env_float(name: str, default: float, minimum: float, maximum: float) -> float:
+    try:
+        value = float(os.getenv(name, str(default)))
+    except (TypeError, ValueError):
+        value = default
+    if not math.isfinite(value):
+        value = default
+    return max(minimum, min(maximum, value))
+
+
+def _bounded_env_int(name: str, default: int, minimum: int, maximum: int) -> int:
+    try:
+        value = int(os.getenv(name, str(default)))
+    except (TypeError, ValueError):
+        value = default
+    return max(minimum, min(maximum, value))
+
+
+YOUTUBE_MIN_ATTEMPT_INTERVAL_SECONDS = _bounded_env_float("YOUTUBE_MIN_ATTEMPT_INTERVAL_SECONDS", 5.0, 0.0, 60.0)
+YOUTUBE_CLIENT_FALLBACK_INTERVAL_SECONDS = _bounded_env_float("YOUTUBE_CLIENT_FALLBACK_INTERVAL_SECONDS", 2.0, 0.0, 30.0)
+YOUTUBE_RATE_LIMIT_COOLDOWN_SECONDS = _bounded_env_int("YOUTUBE_RATE_LIMIT_COOLDOWN_SECONDS", 300, 30, 3600)
+YOUTUBE_SLEEP_INTERVAL_REQUESTS = _bounded_env_float("YOUTUBE_SLEEP_INTERVAL_REQUESTS", 1.0, 0.0, 10.0)
+YOUTUBE_INFO_CACHE_TTL_SECONDS = _bounded_env_int("YOUTUBE_INFO_CACHE_TTL_SECONDS", 45, 0, 180)
+YOUTUBE_INFO_CACHE_MAX = 64
+# Do not let yt-dlp silently retry YouTube requests after upstream 429 responses.
+# These are scoped to YouTube only; social extractors retain their normal retry behavior.
+YOUTUBE_RETRY_OPTIONS = {
+    "retries": 0,
+    "extractor_retries": 0,
+    "fragment_retries": 0,
+    "file_access_retries": 0,
+    "concurrent_fragment_downloads": 1,
+}
+
+YOUTUBE_PROXY_SCHEMES = {"http", "https", "socks4", "socks5", "socks5h"}
+
+
+
+def _read_int_file(path: str) -> int | None:
+    try:
+        raw = Path(path).read_text(encoding="utf-8").strip()
+        return int(raw) if raw.isdigit() else None
+    except (OSError, ValueError):
+        return None
+
+
+def _memory_snapshot() -> dict:
+    """Container memory (cgroup v2/v1) so out-of-memory restarts are visible in /health."""
+    mb = lambda value: round(value / (1024 * 1024), 1) if isinstance(value, int) else None
+    current = _read_int_file("/sys/fs/cgroup/memory.current") or _read_int_file("/sys/fs/cgroup/memory/memory.usage_in_bytes")
+    limit = _read_int_file("/sys/fs/cgroup/memory.max") or _read_int_file("/sys/fs/cgroup/memory/memory.limit_in_bytes")
+    peak = _read_int_file("/sys/fs/cgroup/memory.peak") or _read_int_file("/sys/fs/cgroup/memory/memory.max_usage_in_bytes")
+    if limit and limit > 1 << 50:
+        limit = None
+    oom_kill = None
+    try:
+        for line in Path("/sys/fs/cgroup/memory.events").read_text(encoding="utf-8").splitlines():
+            if line.startswith("oom_kill "):
+                oom_kill = int(line.split()[1])
+    except (OSError, ValueError):
+        pass
+    return {"currentMB": mb(current), "limitMB": mb(limit), "peakMB": mb(peak), "oomKillCount": oom_kill}
+
+
+def _log_memory(label: str) -> None:
+    snap = _memory_snapshot()
+    if snap.get("currentMB") is not None:
+        print(f"[Petik memory] {label}: {snap['currentMB']} MB / {snap['limitMB']} MB (peak {snap['peakMB']} MB)", flush=True)
+
+
+YOUTUBE_PROXY_LOCK = threading.Lock()
+YOUTUBE_PROXY_BURNED: dict[str, float] = {}
+YOUTUBE_PROXY_USE_COUNT: dict[str, int] = {}
+YOUTUBE_PROXY_BURN_SECONDS = max(10, int(os.getenv("YOUTUBE_PROXY_BURN_SECONDS", "120") or 120))
+YOUTUBE_ROTATION_MAX_ATTEMPTS = max(1, int(os.getenv("YOUTUBE_ROTATION_MAX_ATTEMPTS", "4") or 4))
+YOUTUBE_LOCAL = threading.local()
+youtube_preview_proxy: dict[str, str] = {}
+YOUTUBE_DOWNLOAD_INFO_TTL_SECONDS = max(0, int(os.getenv("YOUTUBE_DOWNLOAD_INFO_TTL_SECONDS", "900") or 0))
+YOUTUBE_DOWNLOAD_INFO: dict[str, tuple[dict, float]] = {}
+
+
+def _remember_youtube_download_info(url: str, info: dict) -> None:
+    """Keep the inspected info so Simpan does not re-extract (a second YouTube hit)."""
+    if YOUTUBE_DOWNLOAD_INFO_TTL_SECONDS <= 0 or not isinstance(info, dict):
+        return
+    now = time.monotonic()
+    with state_lock:
+        for key, value in list(YOUTUBE_DOWNLOAD_INFO.items()):
+            if value[1] <= now:
+                YOUTUBE_DOWNLOAD_INFO.pop(key, None)
+        YOUTUBE_DOWNLOAD_INFO[url] = (copy.deepcopy(info), now + YOUTUBE_DOWNLOAD_INFO_TTL_SECONDS)
+        while len(YOUTUBE_DOWNLOAD_INFO) > 12:
+            YOUTUBE_DOWNLOAD_INFO.pop(next(iter(YOUTUBE_DOWNLOAD_INFO)))
+
+
+def _take_youtube_download_info(url: str) -> dict | None:
+    now = time.monotonic()
+    with state_lock:
+        cached = YOUTUBE_DOWNLOAD_INFO.get(url)
+    if not cached or cached[1] <= now:
+        return None
+    return copy.deepcopy(cached[0])
+
+
+
+def _valid_youtube_proxy(value: str) -> str | None:
+    value = (value or "").strip()
+    if not value:
+        return None
+    try:
+        parsed = urlparse(value)
+    except ValueError:
+        return None
+    if parsed.scheme.lower() not in YOUTUBE_PROXY_SCHEMES or not parsed.hostname:
+        return None
+    return value
+
+
+def _youtube_proxy_pool() -> list[str]:
+    """All configured YouTube egress proxies, in stable order.
+
+    Sources: YOUTUBE_PROXY and YOUTUBE_PROXY_POOL (comma separated) plus an
+    optional file (YOUTUBE_PROXY_POOL_FILE, one URL per line) that start.sh
+    fills as extra WARP tunnels come up in the background.
+    """
+    values: list[str] = []
+    for env_name in ("YOUTUBE_PROXY", "YOUTUBE_PROXY_POOL"):
+        values.extend(os.getenv(env_name, "").split(","))
+    pool_file = os.getenv("YOUTUBE_PROXY_POOL_FILE", "").strip()
+    if pool_file:
+        try:
+            values.extend(Path(pool_file).read_text(encoding="utf-8").split())
+        except OSError:
+            pass
+    pool: list[str] = []
+    for item in values:
+        proxy = _valid_youtube_proxy(item)
+        if proxy and proxy not in pool:
+            pool.append(proxy)
+    return pool
+
+
+def _pick_youtube_proxy() -> str | None:
+    """Choose the least-used healthy proxy; if all are burned, the one recovering first."""
+    pool = _youtube_proxy_pool()
+    if not pool:
+        return None
+    now = time.monotonic()
+    with YOUTUBE_PROXY_LOCK:
+        healthy = [item for item in pool if YOUTUBE_PROXY_BURNED.get(item, 0.0) <= now]
+        if healthy:
+            choice = min(healthy, key=lambda item: YOUTUBE_PROXY_USE_COUNT.get(item, 0))
+        else:
+            choice = min(pool, key=lambda item: YOUTUBE_PROXY_BURNED.get(item, 0.0))
+        YOUTUBE_PROXY_USE_COUNT[choice] = YOUTUBE_PROXY_USE_COUNT.get(choice, 0) + 1
+    return choice
+
+
+def _youtube_proxy() -> str | None:
+    """Proxy bound to this operation (so extraction, download and preview share one IP)."""
+    bound = getattr(YOUTUBE_LOCAL, "proxy", None)
+    if bound:
+        return bound
+    pool = _youtube_proxy_pool()
+    if not pool:
+        return None
+    now = time.monotonic()
+    with YOUTUBE_PROXY_LOCK:
+        healthy = [item for item in pool if YOUTUBE_PROXY_BURNED.get(item, 0.0) <= now]
+    return (healthy or pool)[0]
+
+
+WARP_STATE_DIR = Path(os.getenv("WARP_STATE_DIR", "/tmp/warp") or "/tmp/warp")
+
+
+def _warp_signal(name: str) -> None:
+    """Touch a small marker file read by warp_rotate.sh (v1.20). Never raises."""
+    if os.getenv("YOUTUBE_WARP_ACTIVE") != "1":
+        return
+    try:
+        WARP_STATE_DIR.mkdir(parents=True, exist_ok=True)
+        (WARP_STATE_DIR / name).touch()
+    except OSError:
+        pass
+
+
+def _warp_rotation_status() -> dict:
+    enabled = os.getenv("YOUTUBE_WARP_ACTIVE") == "1" and os.getenv("WARP_ROTATE_ENABLED", "1") != "0"
+    status: dict = {"enabled": False}
+    if not enabled:
+        return status
+    status = {"enabled": True, "rotations": 0, "failures": 0}
+    try:
+        data = json.loads((WARP_STATE_DIR / "rotate-status.json").read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            for key in ("intervalSeconds", "minGapSeconds", "graceSeconds", "rotations", "failures",
+                        "lastRotationEpoch", "lastFailureEpoch"):
+                if isinstance(data.get(key), int):
+                    status[key] = data[key]
+    except (OSError, ValueError):
+        pass
+    return status
+
+
+def _burn_youtube_proxy(proxy: str | None) -> None:
+    if not proxy:
+        return
+    with YOUTUBE_PROXY_LOCK:
+        YOUTUBE_PROXY_BURNED[proxy] = time.monotonic() + YOUTUBE_PROXY_BURN_SECONDS
+    match = re.fullmatch(r"socks5h?://127\.0\.0\.1:(\d{2,5})", proxy)
+    if match:
+        _warp_signal(f"rotate-{match.group(1)}")
+
+
+def _youtube_proxy_health() -> dict:
+    pool = _youtube_proxy_pool()
+    now = time.monotonic()
+    with YOUTUBE_PROXY_LOCK:
+        burned = [max(0, int(round(YOUTUBE_PROXY_BURNED.get(item, 0.0) - now))) for item in pool]
+    healthy = sum(1 for value in burned if value <= 0)
+    return {"poolSize": len(pool), "healthy": healthy, "burnedRemainingSeconds": [v for v in burned if v > 0]}
+
+
+def _youtube_has_healthy_proxy(exclude: str | None = None) -> bool:
+    pool = [item for item in _youtube_proxy_pool() if item != exclude]
+    now = time.monotonic()
+    with YOUTUBE_PROXY_LOCK:
+        return any(YOUTUBE_PROXY_BURNED.get(item, 0.0) <= now for item in pool)
+
+
+def _youtube_is_blocked_error(exc: BaseException) -> bool:
+    code = _youtube_error_code(str(exc))
+    text = str(exc).lower()
+    return code in {"http_429", "bot_check"} or "http error 429" in text or "429" in text and "youtube" in text
+
+
+def _with_youtube_rotation(operation, prefer_proxy: str | None = None):
+    """Run a YouTube operation; on 429/anti-bot, burn this proxy and retry on another.
+
+    Without a proxy pool this is a plain call. Each retry uses a different WARP
+    tunnel (different Cloudflare identity), so switching videos no longer waits
+    for a long global cooldown while another tunnel is still healthy.
+    """
+    _warp_signal("active")
+    pool = _youtube_proxy_pool()
+    if not pool:
+        return operation()
+    attempts = min(len(pool), YOUTUBE_ROTATION_MAX_ATTEMPTS)
+    last_error: BaseException | None = None
+    for attempt in range(attempts):
+        proxy = None
+        if attempt == 0 and prefer_proxy and prefer_proxy in pool:
+            with YOUTUBE_PROXY_LOCK:
+                if YOUTUBE_PROXY_BURNED.get(prefer_proxy, 0.0) <= time.monotonic():
+                    proxy = prefer_proxy
+        proxy = proxy or _pick_youtube_proxy()
+        YOUTUBE_LOCAL.proxy = proxy
+        try:
+            return operation()
+        except Exception as exc:
+            last_error = exc
+            if not _youtube_is_blocked_error(exc):
+                raise
+            _burn_youtube_proxy(proxy)
+            if attempt >= attempts - 1 or not _youtube_has_healthy_proxy():
+                raise
+            time.sleep(1.0)
+        finally:
+            YOUTUBE_LOCAL.proxy = None
+    if last_error:
+        raise last_error
+    return operation()
+
+
+def _youtube_proxy_kind() -> str | None:
+    pool = _youtube_proxy_pool()
+    if not pool:
+        return None
+    local = all((urlparse(item).hostname or "").lower() in {"127.0.0.1", "localhost"} for item in pool)
+    return "warp" if local and os.getenv("YOUTUBE_WARP_ACTIVE") == "1" else "custom"
+
+
+class _HttpxUpstream:
+    """Minimal urllib-like response wrapper so /api/preview can stream through a proxy."""
+
+    def __init__(self, url: str, headers: dict, proxy: str, timeout: float = 30.0):
+        self._client = httpx.Client(proxy=proxy, timeout=httpx.Timeout(timeout, connect=15.0), follow_redirects=True)
+        try:
+            request = self._client.build_request("GET", url, headers=headers)
+            self._response = self._client.send(request, stream=True)
+        except Exception:
+            self._client.close()
+            raise
+        self.status = self._response.status_code
+        self.headers = self._response.headers
+        self._iter = self._response.iter_raw(256 * 1024)
+        self._buffer = b""
+
+    def read(self, size: int = 262144) -> bytes:
+        if self._buffer:
+            chunk, self._buffer = self._buffer[:size], self._buffer[size:]
+            return chunk
+        try:
+            return next(self._iter)
+        except StopIteration:
+            return b""
+
+    def close(self) -> None:
+        try:
+            self._response.close()
+        finally:
+            self._client.close()
+
+YOUTUBE_RATE_LOCK = threading.Lock()
+YOUTUBE_NETWORK_PROBE_LOCK = threading.Lock()
+YOUTUBE_INFO_CACHE: dict[str, tuple[dict, float]] = {}
+youtube_last_attempt_monotonic = 0.0
+youtube_cooldown_until_monotonic = 0.0
+youtube_429_count = 0
+youtube_network_probe_last_monotonic = 0.0
+YOUTUBE_DIAGNOSTICS_LOCK = threading.Lock()
+YOUTUBE_DIAGNOSTICS = {
+    "lastOutcome": "not-run",
+    "lastStage": "not-started",
+    "lastErrorStage": None,
+    "lastErrorEvent": None,
+    "stageEvents": [],
+    "providerAttemptEvents": [],
+    "providerEventBaseline": 0,
+    "attemptedClients": [],
+    "clientOutcomes": [],
+    "providerAdvertised": None,
+    "providerNames": [],
+    "tokenGenerationObserved": False,
+    "providerTelemetryAvailable": False,
+    "providerRequestCount": 0,
+    "providerHttpSuccessCount": 0,
+    "providerHttpFailureCount": 0,
+    "providerTokenResponseCount": 0,
+    "providerLastStatusCode": None,
+    "providerLastRequestAt": None,
+    "providerLastTokenResponseAt": None,
+    "providerRequestBaseline": 0,
+    "providerTokenResponseBaseline": 0,
+    "providerRequestsThisAttempt": 0,
+    "providerTokenResponsesThisAttempt": 0,
+    "lastStrategy": None,
+    "hlsFormatsObserved": False,
+    "rootCauseHint": None,
+    "lastErrorCode": None,
+    "attemptId": None,
+    "attemptStartedAt": None,
+    "errorEvents": [],
+    "httpStatus": None,
+    "http429Observed": False,
+    "lastHttp429Client": None,
+    "lastHttp429Stage": None,
+    "lastHttp429At": None,
+    "cooldownRemainingSeconds": 0,
+    "infoCacheHit": False,
+    "providerMode": "bgutil",
+    "updatedAt": None,
+}
+youtube_client_cache: dict[str, tuple[str, float]] = {}
+# Only one YouTube extraction/download may run at a time per API process. This
+# makes the local BgUtils counter delta attributable to one attempt.
+YOUTUBE_ATTEMPT_LOCK = threading.Lock()
+YOUTUBE_COOKIE_LOCK = threading.Lock()
+YOUTUBE_COOKIE_PATH = TEMP_ROOT / "youtube-cookies.txt"
+
 
 def _base_url(request: Request) -> str:
-    configured = os.getenv("PUBLIC_BASE_URL") or os.getenv("RENDER_EXTERNAL_URL")
+    # Download tokens are kept in this process's memory. On Render, prefer
+    # this exact service's generated hostname so a shared/stale PUBLIC_BASE_URL
+    # cannot send the browser to the other Petik service and produce HTTP 404.
+    configured = os.getenv("RENDER_EXTERNAL_URL") or os.getenv("PUBLIC_BASE_URL")
     if configured:
         return configured.rstrip("/")
     host = request.headers.get("x-forwarded-host") or request.headers.get("host") or str(request.url.netloc)
@@ -166,6 +672,10 @@ def _normalise_and_validate(raw_url: str) -> tuple[str, str]:
         platform = "pinterest"
     elif host == "soundcloud.com" or host.endswith(".soundcloud.com"):
         platform = "soundcloud"
+    elif host == "spotify.link" or host == "spotify.com" or host.endswith(".spotify.com"):
+        platform = "spotify"
+    elif host == "apple.co" or host.endswith(".apple.co") or host == "music.apple.com" or host.endswith(".music.apple.com") or host == "itunes.apple.com" or host.endswith(".itunes.apple.com"):
+        platform = "applemusic"
     elif host == "youtube.com" or host.endswith(".youtube.com") or host in {"youtu.be", "youtube-nocookie.com"}:
         platform = "youtube"
     elif host == "instagram.com" or host.endswith(".instagram.com") or host == "instagr.am":
@@ -178,6 +688,15 @@ def _normalise_and_validate(raw_url: str) -> tuple[str, str]:
         platform = "twitter"
     elif host == "snapchat.com" or host.endswith(".snapchat.com"):
         platform = "snapchat"
+    elif host == "dailymotion.com" or host.endswith(".dailymotion.com") or host == "dai.ly":
+        platform = "dailymotion"
+    elif host == "linkedin.com" or host.endswith(".linkedin.com"):
+        platform = "linkedin"
+    # Pemisahan server: YouTube hanya di instans YouTube, sisanya di instans sosmed.
+    if SERVICE_ROLE == "social" and platform == "youtube":
+        raise ValueError("Tautan YouTube ditangani server khusus YouTube Petik, bukan server ini.")
+    if SERVICE_ROLE == "youtube" and platform != "youtube":
+        raise ValueError("Server ini khusus YouTube. Platform lain ditangani server sosmed Petik.")
     return value, platform
 
 
@@ -189,7 +708,805 @@ def _safe_filename(info: dict, suffix: str) -> str:
     return f"{title}.{safe_suffix}"
 
 
-def _yt_common_options() -> dict:
+BGUTIL_PROVIDER_DEFAULT_URL = "http://127.0.0.1:4416"
+BGUTIL_PROVIDER_VERSION = "2.0.2"
+YOUTUBE_WPC_PACKAGE_VERSION = "1.1.2"
+
+
+def _wpc_browser_path() -> str | None:
+    """Return an explicitly configured or discoverable Chrome/Chromium binary."""
+    configured = os.getenv("YOUTUBE_WPC_BROWSER_PATH", "").strip()
+    if configured:
+        candidate = Path(configured)
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+        return None
+    for command in ("chromium", "chromium-browser", "google-chrome", "google-chrome-stable"):
+        found = shutil.which(command)
+        if found:
+            return found
+    return None
+
+
+def _wpc_status() -> dict:
+    """Report whether WPC can actually launch; the package auto-registers in yt-dlp."""
+    installed = _package_available("yt-dlp-getpot-wpc")
+    browser_path = _wpc_browser_path()
+    try:
+        from importlib.metadata import version as package_version
+        installed_version = package_version("yt-dlp-getpot-wpc") if installed else None
+    except Exception:
+        installed_version = None
+    requested = os.getenv("YOUTUBE_WPC_ENABLED", "0").strip() == "1"
+    version_matches = installed_version == YOUTUBE_WPC_PACKAGE_VERSION
+    runtime_available = bool(installed and version_matches and browser_path)
+    runtime_enabled = bool(requested and runtime_available)
+    return {
+        "requested": requested,
+        "pluginInstalled": installed,
+        "pluginVersion": installed_version,
+        "versionMatches": version_matches,
+        "expectedPluginVersion": YOUTUBE_WPC_PACKAGE_VERSION,
+        "browserAvailable": bool(browser_path),
+        "browserPath": browser_path,
+        "runtimeAvailable": runtime_available,
+        "runtimeEnabled": runtime_enabled,
+        "configuredAndReady": runtime_enabled,
+        "providerAutoDiscovered": installed,
+        "providerMode": os.getenv("YOUTUBE_POT_PROVIDER_MODE", "bgutil").strip().lower(),
+    }
+
+
+def _bgutil_provider_status() -> dict:
+    """Check BgUtils directly and the loopback telemetry proxy, if available."""
+    enabled = os.getenv("BGUTIL_POT_PROVIDER_ENABLED", "1").strip() == "1"
+    base_url = (os.getenv("BGUTIL_POT_PROVIDER_URL") or BGUTIL_PROVIDER_DEFAULT_URL).strip().rstrip("/")
+    telemetry_url = (os.getenv("BGUTIL_TELEMETRY_URL") or "http://127.0.0.1:4417").strip().rstrip("/")
+    plugin_version = None
+    try:
+        from importlib.metadata import version as package_version
+        plugin_version = package_version("bgutil-ytdlp-pot-provider")
+    except Exception:
+        plugin_version = None
+
+    server_version = None
+    server_uptime = None
+    server_available = False
+    telemetry = None
+    telemetry_available = False
+    if enabled:
+        try:
+            request = urllib.request.Request(
+                f"{base_url}/ping",
+                headers={"User-Agent": "Petik-Health/1.25.0"},
+            )
+            with urllib.request.urlopen(request, timeout=1.2) as response:
+                payload = json.loads(response.read(4096).decode("utf-8", errors="replace"))
+            if isinstance(payload, dict) and payload.get("version"):
+                server_version = str(payload.get("version"))[:40]
+                server_uptime = payload.get("server_uptime")
+                server_available = True
+        except Exception:
+            pass
+        try:
+            request = urllib.request.Request(
+                f"{telemetry_url}/stats",
+                headers={"User-Agent": "Petik-Health/1.25.0"},
+            )
+            with urllib.request.urlopen(request, timeout=0.8) as response:
+                candidate = json.loads(response.read(4096).decode("utf-8", errors="replace"))
+            required = {"requestCount", "httpSuccessCount", "httpFailureCount", "tokenResponseCount", "lastEventId"}
+            if isinstance(candidate, dict) and required.issubset(candidate):
+                telemetry = candidate
+                telemetry_available = True
+        except Exception:
+            pass
+
+    plugin_matches = plugin_version == BGUTIL_PROVIDER_VERSION
+    server_matches = server_version == BGUTIL_PROVIDER_VERSION
+    return {
+        "enabled": enabled,
+        "ready": bool(enabled and server_available and plugin_matches and server_matches),
+        "serverAvailable": server_available,
+        "pluginVersion": plugin_version,
+        "serverVersion": server_version,
+        "serverUptimeSeconds": server_uptime,
+        "expectedVersion": BGUTIL_PROVIDER_VERSION,
+        "baseUrl": base_url,
+        "clientBaseUrl": telemetry_url if telemetry_available else base_url,
+        "telemetryAvailable": telemetry_available,
+        "telemetry": telemetry or {},
+    }
+
+
+def _youtube_cookies_file() -> str | None:
+    """Materialize optional Netscape cookies supplied through a secret env var.
+
+    The cookie value is never returned by health endpoints or written to logs.
+    It is written only to ephemeral /tmp with owner-only permissions.
+    """
+    encoded = "".join(os.getenv("YOUTUBE_COOKIES_B64", "").split())
+    if not encoded:
+        return None
+    if len(encoded) > 2_000_000:
+        raise RuntimeError("YOUTUBE_COOKIES_B64 terlalu besar (maksimal 1,5 MB setelah decode).")
+    with YOUTUBE_COOKIE_LOCK:
+        try:
+            raw = base64.b64decode(encoded, validate=True)
+            if len(raw) > 1_500_000:
+                raise ValueError("cookie file too large")
+            content = raw.decode("utf-8-sig")
+        except (binascii.Error, UnicodeDecodeError, ValueError) as exc:
+            raise RuntimeError("YOUTUBE_COOKIES_B64 tidak valid. Gunakan file cookies format Netscape yang di-Base64.") from exc
+        lines = [line for line in content.splitlines() if line and (not line.startswith("#") or line.startswith("#HttpOnly_"))]
+        if not any(len(line.split("\t")) >= 7 for line in lines):
+            raise RuntimeError("File cookies YouTube bukan format Netscape yang valid.")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+        fd = os.open(str(YOUTUBE_COOKIE_PATH), flags, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "wb", closefd=False) as handle:
+                handle.write(raw)
+                handle.flush()
+        finally:
+            os.close(fd)
+        return str(YOUTUBE_COOKIE_PATH)
+
+
+def _youtube_cookie_configured() -> bool:
+    return bool(os.getenv("YOUTUBE_COOKIES_B64", "").strip())
+
+
+def _cleanup_youtube_cookie_file() -> None:
+    """Remove the ephemeral materialized cookie jar after a YouTube operation."""
+    with YOUTUBE_COOKIE_LOCK:
+        try:
+            YOUTUBE_COOKIE_PATH.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _update_youtube_diagnostics(**updates) -> None:
+    with YOUTUBE_DIAGNOSTICS_LOCK:
+        YOUTUBE_DIAGNOSTICS.update(updates)
+        YOUTUBE_DIAGNOSTICS["updatedAt"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _youtube_http_status(message: str) -> int | None:
+    """Extract only a numeric HTTP status from an yt-dlp error string."""
+    match = re.search(r"(?:http\s+error|status\s+code|http\s+status)\s*[:=]?\s*(\d{3})", str(message or ""), re.I)
+    if match:
+        status = int(match.group(1))
+        return status if 100 <= status <= 599 else None
+    match = re.search(r"\b(403|429|500|502|503|504)\s*[: ]", str(message or ""), re.I)
+    return int(match.group(1)) if match else None
+
+
+def _youtube_error_code(message: str) -> str:
+    lowered = str(message or "").lower()
+    if "sign in to confirm" in lowered or "confirm you're not a bot" in lowered or "confirm you’re not a bot" in lowered:
+        return "bot_check"
+    if "po token" in lowered or "bgutil" in lowered or "botguard" in lowered:
+        return "po_token"
+    http_status = _youtube_http_status(message)
+    if http_status == 429:
+        return "http_429"
+    if http_status in {500, 502, 503, 504}:
+        return "http_5xx"
+    if http_status == 403 or "http error 403" in lowered or "403: forbidden" in lowered:
+        return "http_403"
+    if "no hls formats" in lowered or "no hls format" in lowered:
+        return "no_hls_formats"
+    if any(term in lowered for term in ("no formats", "no video formats", "requested format is not available", "no downloadable formats", "format yang dapat diunduh", "format non-hls", "sabr", "m3u8")):
+        return "no_downloadable_formats"
+    if "login_required" in lowered or "sign in" in lowered or "login" in lowered:
+        return "login_required"
+    if "timed out" in lowered or "timeout" in lowered:
+        return "timeout"
+    return "extractor_error"
+
+
+def _youtube_rate_control_snapshot() -> dict:
+    now = time.monotonic()
+    with YOUTUBE_RATE_LOCK:
+        cooldown = max(0, int(round(youtube_cooldown_until_monotonic - now)))
+    return {
+        "minimumAttemptIntervalSeconds": YOUTUBE_MIN_ATTEMPT_INTERVAL_SECONDS,
+        "clientFallbackIntervalSeconds": YOUTUBE_CLIENT_FALLBACK_INTERVAL_SECONDS,
+        "cooldownSeconds": YOUTUBE_RATE_LIMIT_COOLDOWN_SECONDS,
+        "cooldownRemainingSeconds": cooldown,
+        "sleepBetweenExtractorRequestsSeconds": YOUTUBE_SLEEP_INTERVAL_REQUESTS,
+        "inspectCacheTtlSeconds": YOUTUBE_INFO_CACHE_TTL_SECONDS,
+    }
+
+
+def _activate_youtube_cooldown(client: str | None, stage: str | None) -> None:
+    global youtube_cooldown_until_monotonic, youtube_429_count
+    now = time.monotonic()
+    bound = getattr(YOUTUBE_LOCAL, "proxy", None)
+    if bound and len(_youtube_proxy_pool()) > 1:
+        _burn_youtube_proxy(bound)
+        if _youtube_has_healthy_proxy(exclude=bound):
+            # Another tunnel is healthy: rotate instead of freezing all of YouTube.
+            with YOUTUBE_RATE_LOCK:
+                youtube_429_count += 1
+            _update_youtube_diagnostics(
+                http429Observed=True, lastHttp429Client=client, lastHttp429Stage=stage,
+                lastHttp429At=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                lastErrorCode="http_429", lastErrorEvent="http_429",
+                lastErrorStage=stage or "http_429", httpStatus=429,
+            )
+            return
+    with YOUTUBE_RATE_LOCK:
+        youtube_cooldown_until_monotonic = max(
+            youtube_cooldown_until_monotonic, now + YOUTUBE_RATE_LIMIT_COOLDOWN_SECONDS
+        )
+        youtube_429_count += 1
+    _update_youtube_diagnostics(
+        http429Observed=True,
+        lastHttp429Client=client,
+        lastHttp429Stage=stage,
+        lastHttp429At=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        lastErrorCode="http_429",
+        lastErrorEvent="http_429",
+        lastErrorStage=stage or "http_429",
+        httpStatus=429,
+    )
+
+
+def _youtube_fallback_pause() -> None:
+    """Space distinct client attempts; the 429 path never reaches this pause."""
+    if YOUTUBE_CLIENT_FALLBACK_INTERVAL_SECONDS > 0:
+        time.sleep(YOUTUBE_CLIENT_FALLBACK_INTERVAL_SECONDS)
+
+
+def _youtube_request_gate(*, allow_recent_inspect_followup: bool = False) -> None:
+    """Honor cooldown and spacing; permit one immediate save after a fresh inspect."""
+    global youtube_last_attempt_monotonic
+    now = time.monotonic()
+    with YOUTUBE_RATE_LOCK:
+        remaining = youtube_cooldown_until_monotonic - now
+        if remaining > 0:
+            wait_for = 0.0
+        else:
+            wait_for = 0.0 if allow_recent_inspect_followup else max(
+                0.0, YOUTUBE_MIN_ATTEMPT_INTERVAL_SECONDS - (now - youtube_last_attempt_monotonic)
+            )
+    if remaining > 0:
+        seconds = max(1, int(round(remaining)))
+        _update_youtube_diagnostics(
+            lastOutcome="cooldown-blocked", lastStage="rate_limit_cooldown",
+            lastErrorCode="http_429", lastErrorEvent="http_429", lastErrorStage="rate_limit_cooldown",
+            httpStatus=429, cooldownRemainingSeconds=seconds,
+        )
+        raise RuntimeError(f"YouTube HTTP Error 429: permintaan ditahan sementara selama cooldown ({seconds} detik tersisa).")
+    if wait_for > 0:
+        time.sleep(wait_for)
+    with YOUTUBE_RATE_LOCK:
+        now = time.monotonic()
+        remaining = youtube_cooldown_until_monotonic - now
+        if remaining > 0:
+            seconds = max(1, int(round(remaining)))
+            _update_youtube_diagnostics(
+                lastOutcome="cooldown-blocked", lastStage="rate_limit_cooldown",
+                lastErrorCode="http_429", lastErrorEvent="http_429", lastErrorStage="rate_limit_cooldown",
+                httpStatus=429, cooldownRemainingSeconds=seconds,
+            )
+            raise RuntimeError(f"YouTube HTTP Error 429: permintaan ditahan sementara selama cooldown ({seconds} detik tersisa).")
+        youtube_last_attempt_monotonic = now
+    _update_youtube_diagnostics(cooldownRemainingSeconds=0)
+
+
+def _get_cached_youtube_info(url: str) -> dict | None:
+    if YOUTUBE_INFO_CACHE_TTL_SECONDS <= 0:
+        return None
+    now = time.monotonic()
+    with state_lock:
+        cached = YOUTUBE_INFO_CACHE.get(url)
+        if not cached:
+            return None
+        if cached[1] <= now:
+            YOUTUBE_INFO_CACHE.pop(url, None)
+            return None
+        return copy.deepcopy(cached[0])
+
+
+def _cache_youtube_info(url: str, info: dict) -> None:
+    if YOUTUBE_INFO_CACHE_TTL_SECONDS <= 0:
+        return
+    now = time.monotonic()
+    with state_lock:
+        for key, value in list(YOUTUBE_INFO_CACHE.items()):
+            if value[1] <= now:
+                YOUTUBE_INFO_CACHE.pop(key, None)
+        YOUTUBE_INFO_CACHE[url] = (copy.deepcopy(info), now + YOUTUBE_INFO_CACHE_TTL_SECONDS)
+        while len(YOUTUBE_INFO_CACHE) > YOUTUBE_INFO_CACHE_MAX:
+            YOUTUBE_INFO_CACHE.pop(next(iter(YOUTUBE_INFO_CACHE)))
+
+
+def _consume_youtube_inspect_cache(url: str) -> bool:
+    """Allow one immediate download following a successful inspection of this URL."""
+    now = time.monotonic()
+    with state_lock:
+        cached = YOUTUBE_INFO_CACHE.pop(url, None)
+    return bool(cached and cached[1] > now)
+
+
+def _youtube_safe_extractor_overrides() -> dict:
+    """Read optional, allowlisted test knobs without exposing secret values."""
+    result: dict = {}
+    host = os.getenv("YOUTUBE_INNERTUBE_HOST", "").strip().lower()
+    allowed_hosts = {"youtubei.googleapis.com", "www.youtube.com", "music.youtube.com", "studio.youtube.com"}
+    if host in allowed_hosts:
+        result["innertube_host"] = [host]
+    key = os.getenv("YOUTUBE_INNERTUBE_KEY", "").strip()
+    if key and len(key) <= 256 and re.fullmatch(r"[A-Za-z0-9._-]+", key):
+        result["innertube_key"] = [key]
+    raw_skip = os.getenv("YOUTUBE_PLAYER_SKIP", "")
+    skip_values = [item.strip().lower() for item in raw_skip.split(",") if item.strip()]
+    skip_values = [item for item in skip_values if item in {"configs", "webpage", "js", "initial_data"}]
+    if skip_values:
+        result["player_skip"] = sorted(set(skip_values))
+    visitor_data = os.getenv("YOUTUBE_VISITOR_DATA", "").strip()
+    if (
+        visitor_data and len(visitor_data) <= 512
+        and re.fullmatch(r"[A-Za-z0-9_-]+={0,2}", visitor_data)
+        and {"webpage", "configs"}.issubset(set(skip_values))
+        and not _youtube_cookie_configured()
+    ):
+        result["visitor_data"] = [visitor_data]
+    return result
+
+
+def _youtube_extra_clients() -> list[str]:
+    values = [item.strip().lower() for item in os.getenv("YOUTUBE_EXTRA_CLIENTS", "").split(",") if item.strip()]
+    return list(dict.fromkeys(item for item in values if item in YOUTUBE_EXTRA_CLIENT_ALLOWLIST))
+
+
+def _youtube_impersonate_target() -> str | None:
+    if not HAS_CURL_CFFI:
+        return None
+    value = os.getenv("YOUTUBE_HTTP_IMPERSONATE", "").strip().lower()
+    if re.fullmatch(r"(?:chrome|safari|firefox|edge)(?:[-_]?[0-9]{2,3})?", value):
+        return value
+    return None
+
+
+def _youtube_diagnostics_snapshot() -> dict:
+    with YOUTUBE_DIAGNOSTICS_LOCK:
+        return {
+            **YOUTUBE_DIAGNOSTICS,
+            "attemptedClients": list(YOUTUBE_DIAGNOSTICS.get("attemptedClients") or []),
+            "clientOutcomes": [dict(item) for item in (YOUTUBE_DIAGNOSTICS.get("clientOutcomes") or [])],
+            "providerNames": list(YOUTUBE_DIAGNOSTICS.get("providerNames") or []),
+            "stageEvents": [dict(item) for item in (YOUTUBE_DIAGNOSTICS.get("stageEvents") or [])],
+            "providerAttemptEvents": [dict(item) for item in (YOUTUBE_DIAGNOSTICS.get("providerAttemptEvents") or [])],
+            "errorEvents": [dict(item) for item in (YOUTUBE_DIAGNOSTICS.get("errorEvents") or [])],
+        }
+
+
+def _youtube_error_priority(code: str | None) -> int:
+    return {
+        None: 0, "extractor_error": 1, "timeout": 2, "http_5xx": 3,
+        "no_downloadable_formats": 4, "no_hls_formats": 4, "http_403": 5,
+        "po_token": 7, "login_required": 8, "bot_check": 9, "http_429": 10,
+    }.get(code, 2)
+
+
+def _youtube_error_event(code: str | None) -> str | None:
+    return "youtube_bot_check" if code == "bot_check" else code
+
+
+def _record_youtube_attempt(client: str, outcome: str, error_code: str | None = None, stage: str | None = None) -> None:
+    with YOUTUBE_DIAGNOSTICS_LOCK:
+        attempted = list(YOUTUBE_DIAGNOSTICS.get("attemptedClients") or [])
+        if client not in attempted:
+            attempted.append(client)
+        outcomes = list(YOUTUBE_DIAGNOSTICS.get("clientOutcomes") or [])
+        outcomes.append({
+            "attemptId": YOUTUBE_DIAGNOSTICS.get("attemptId"),
+            "client": client, "outcome": outcome, "errorCode": error_code, "stage": stage,
+        })
+        updates = {
+            "attemptedClients": attempted,
+            "clientOutcomes": outcomes[-12:],
+            "lastOutcome": outcome,
+            "lastStage": stage or YOUTUBE_DIAGNOSTICS.get("lastStage"),
+            "updatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }
+        # Keep the first meaningful failure (for example bot_check at Player API)
+        # instead of replacing it with yt-dlp's later generic extractor_error wrapper.
+        previous_error = YOUTUBE_DIAGNOSTICS.get("lastErrorCode")
+        if error_code and _youtube_error_priority(error_code) > _youtube_error_priority(previous_error):
+            updates["lastErrorCode"] = error_code
+            updates["lastErrorStage"] = stage or YOUTUBE_DIAGNOSTICS.get("lastErrorStage")
+            updates["lastErrorEvent"] = _youtube_error_event(error_code)
+        elif outcome in {"success", "download-success"}:
+            updates.update({"lastErrorCode": None, "lastErrorStage": None, "lastErrorEvent": None, "httpStatus": None})
+        YOUTUBE_DIAGNOSTICS.update(updates)
+
+
+def _classify_youtube_stage(message: str) -> str | None:
+    """Map yt-dlp debug text to safe stage labels; never retain the raw line."""
+    value = str(message or "").lower()
+    if "po token providers:" in value:
+        return "provider_discovery"
+    if "generating a" in value and "po token" in value:
+        return "po_token_generation"
+    if "downloading" in value and "player api json" in value:
+        return "innertube_player_api"
+    if "downloading" in value and "client config" in value:
+        return "innertube_client_config"
+    if "downloading" in value and ("initial data" in value or "initial data json" in value):
+        return "youtube_initial_data"
+    if "downloading" in value and ("webpage" in value or "watch page" in value):
+        return "youtube_watch_page"
+    if "downloading" in value and "player" in value and ("js" in value or "javascript" in value):
+        return "youtube_player_script"
+    if "downloading" in value and "api json" in value:
+        return "innertube_api"
+    if "extracting url" in value:
+        return "extractor_start"
+    if "formats" in value and any(term in value for term in ("available", "requested", "format")):
+        return "format_selection"
+    http_status = _youtube_http_status(value)
+    if http_status == 429:
+        return "http_429"
+    if http_status in {500, 502, 503, 504}:
+        return "http_5xx"
+    if http_status == 403:
+        return "http_403"
+    return None
+
+
+class _YtDlpDiagnosticLogger:
+    """Capture safe provider-flow evidence without retaining raw URLs or tokens."""
+    def __init__(self, client: str):
+        self.client = client
+        self.logger = logging.getLogger("uvicorn.error")
+        self.last_stage = "extractor_start"
+        self.first_error_stage: str | None = None
+        self.first_error_code: str | None = None
+        self.http_status: int | None = None
+        self.http_429_seen = False
+        self.stage_events: list[dict] = []
+
+    def _stage(self, stage: str, *, update_current: bool = True) -> None:
+        event = {
+            "attemptId": YOUTUBE_DIAGNOSTICS.get("attemptId"),
+            "client": self.client, "stage": stage,
+            "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }
+        self.stage_events.append(event)
+        self.stage_events = self.stage_events[-16:]
+        with YOUTUBE_DIAGNOSTICS_LOCK:
+            history = list(YOUTUBE_DIAGNOSTICS.get("stageEvents") or [])
+            history.append(event)
+            YOUTUBE_DIAGNOSTICS["stageEvents"] = history[-40:]
+            if update_current:
+                self.last_stage = stage
+                YOUTUBE_DIAGNOSTICS["lastStage"] = stage
+            YOUTUBE_DIAGNOSTICS["updatedAt"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+    def _error(self, message: str, *, level: str) -> None:
+        value = str(message or "")
+        stage = _classify_youtube_stage(value)
+        if stage:
+            self._stage(stage)
+        code = _youtube_error_code(value)
+        status = _youtube_http_status(value)
+        if code == "bot_check":
+            self._stage("youtube_bot_check", update_current=False)
+        if status is not None:
+            self.http_status = status
+        if status == 429 or code == "http_429":
+            self.http_429_seen = True
+            _update_youtube_diagnostics(
+                http429Observed=True, lastHttp429Client=self.client,
+                lastHttp429Stage=self.last_stage,
+                lastHttp429At=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            )
+        if _youtube_error_priority(code) > _youtube_error_priority(self.first_error_code):
+            self.first_error_code = code
+            self.first_error_stage = self.last_stage
+        event = {
+            "attemptId": YOUTUBE_DIAGNOSTICS.get("attemptId"),
+            "client": self.client,
+            "stage": self.first_error_stage or self.last_stage,
+            "errorCode": code,
+            "httpStatus": status,
+            "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }
+        with YOUTUBE_DIAGNOSTICS_LOCK:
+            events = list(YOUTUBE_DIAGNOSTICS.get("errorEvents") or [])
+            events.append(event)
+            YOUTUBE_DIAGNOSTICS["errorEvents"] = events[-20:]
+            previous_error = YOUTUBE_DIAGNOSTICS.get("lastErrorCode")
+            if _youtube_error_priority(code) > _youtube_error_priority(previous_error):
+                YOUTUBE_DIAGNOSTICS["lastErrorCode"] = code
+                YOUTUBE_DIAGNOSTICS["lastErrorStage"] = self.first_error_stage or self.last_stage
+                YOUTUBE_DIAGNOSTICS["lastErrorEvent"] = _youtube_error_event(code)
+                YOUTUBE_DIAGNOSTICS["httpStatus"] = status
+            YOUTUBE_DIAGNOSTICS["updatedAt"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        if level == "warning":
+            if any(term in value.lower() for term in ("po token", "bot", "403", "429", "login_required", "no formats")):
+                self.logger.warning("[Petik YouTube] yt_dlp_warning=%s client=%s stage=%s http=%s", code, self.client, self.first_error_stage or self.last_stage, status)
+        else:
+            self.logger.error("[Petik YouTube] yt_dlp_error=%s client=%s stage=%s http=%s", code, self.client, self.first_error_stage or self.last_stage, status)
+
+    def debug(self, message):
+        value = str(message or "")
+        lowered = value.lower()
+        stage = _classify_youtube_stage(value)
+        if stage:
+            self._stage(stage, update_current=(stage != "provider_discovery"))
+        if "po token providers:" in lowered:
+            provider_names = []
+            for name in ("bgutil:http", "bgutil:script-node", "bgutil:script-deno", "wpc"):
+                if name in lowered:
+                    provider_names.append(name)
+            _update_youtube_diagnostics(providerAdvertised=bool(provider_names), providerNames=provider_names)
+            self.logger.info("[Petik YouTube] provider_registry=%s client=%s", ",".join(provider_names) or "none", self.client)
+        if "generating a" in lowered and "po token" in lowered:
+            _update_youtube_diagnostics(tokenGenerationObserved=True, lastStrategy=self.client, lastStage="po_token_generation")
+            context = "gvs" if "gvs" in lowered else "player" if "player" in lowered else "other"
+            self.logger.info("[Petik YouTube] token_generation_requested=true context=%s client=%s", context, self.client)
+        elif "po token" in lowered and any(term in lowered for term in ("generated", "generation failed", "failed to generate")):
+            _update_youtube_diagnostics(tokenGenerationObserved=True, lastStage="po_token_generation")
+            self.logger.info("[Petik YouTube] token_provider_event=true client=%s", self.client)
+
+    def warning(self, message):
+        self._error(str(message or ""), level="warning")
+
+    def error(self, message):
+        self._error(str(message or ""), level="error")
+
+
+def _youtube_provider_status() -> dict:
+    return _bgutil_provider_status()
+
+
+def _begin_youtube_diagnostics_attempt(provider: dict, outcome: str) -> None:
+    telemetry = provider.get("telemetry") or {}
+    request_baseline = int(telemetry.get("requestCount") or 0)
+    token_baseline = int(telemetry.get("tokenResponseCount") or 0)
+    event_baseline = int(telemetry.get("lastEventId") or 0)
+    attempt_id = secrets.token_hex(4)
+    _update_youtube_diagnostics(
+        attemptId=attempt_id,
+        attemptStartedAt=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        errorEvents=[],
+        httpStatus=None,
+        http429Observed=False,
+        lastHttp429Client=None,
+        lastHttp429Stage=None,
+        lastHttp429At=None,
+        infoCacheHit=False,
+        cooldownRemainingSeconds=_youtube_rate_control_snapshot()["cooldownRemainingSeconds"],
+        providerMode=os.getenv("YOUTUBE_POT_PROVIDER_MODE", "bgutil").strip().lower(),
+        lastOutcome=outcome,
+        lastStage="attempt_started",
+        lastErrorStage=None,
+        lastErrorEvent=None,
+        stageEvents=[],
+        providerAttemptEvents=[],
+        providerEventBaseline=event_baseline,
+        attemptedClients=[],
+        clientOutcomes=[],
+        providerAdvertised=None,
+        providerNames=[],
+        tokenGenerationObserved=False,
+        providerTelemetryAvailable=bool(provider.get("telemetryAvailable")),
+        providerRequestCount=request_baseline,
+        providerHttpSuccessCount=int(telemetry.get("httpSuccessCount") or 0),
+        providerHttpFailureCount=int(telemetry.get("httpFailureCount") or 0),
+        providerTokenResponseCount=token_baseline,
+        providerLastStatusCode=telemetry.get("lastStatusCode"),
+        providerLastRequestAt=telemetry.get("lastRequestAt"),
+        providerLastTokenResponseAt=telemetry.get("lastTokenResponseAt"),
+        providerRequestBaseline=request_baseline,
+        providerTokenResponseBaseline=token_baseline,
+        providerRequestsThisAttempt=0,
+        providerTokenResponsesThisAttempt=0,
+        lastErrorCode=None,
+        lastStrategy=None,
+        hlsFormatsObserved=False,
+        rootCauseHint=None,
+    )
+
+
+def _youtube_root_cause_hint(diagnostics: dict) -> str | None:
+    code = diagnostics.get("lastErrorCode")
+    stage = diagnostics.get("lastErrorStage") or diagnostics.get("lastStage")
+    if diagnostics.get("http429Observed") or code == "http_429":
+        return "youtube_http_429_seen_stop_fallback_and_wait_for_process_cooldown"
+    if code == "bot_check":
+        if stage == "innertube_player_api":
+            return "innertube_player_api_bot_check_before_format_delivery_possible_session_or_egress_reputation"
+        if diagnostics.get("providerTelemetryAvailable") is False:
+            return "provider_telemetry_unavailable_token_request_result_unknown"
+        token_responses = int(diagnostics.get("providerTokenResponsesThisAttempt") or 0)
+        requests = int(diagnostics.get("providerRequestsThisAttempt") or 0)
+        if token_responses:
+            return "bot_check_after_provider_returned_po_token_possible_ip_or_session_restriction"
+        if requests:
+            return "provider_called_but_no_po_token_response_confirmed"
+        if diagnostics.get("providerAdvertised"):
+            if stage == "po_token_generation":
+                return "yt_dlp_started_po_token_generation_but_telemetry_saw_no_provider_request_check_provider_route"
+            if stage in {"extractor_start", "youtube_watch_page", "youtube_initial_data", "innertube_client_config"}:
+                return f"bot_check_before_player_or_format_stage_{stage}"
+            return "provider_loaded_but_no_token_request_observed_before_extractor_failure"
+        return "bot_check_without_provider_evidence_possible_client_session_or_egress_restriction"
+    if code == "http_429":
+        return "youtube_rate_limited_retry_after_cooldown_and_reduce_request_rate"
+    if code == "http_403":
+        return "youtube_forbidden_response_check_token_session_and_egress_policy"
+    if code == "http_5xx":
+        return "youtube_upstream_server_error_retry_after_short_cooldown"
+    if code in {"no_downloadable_formats", "no_hls_formats"}:
+        return "client_did_not_expose_a_supported_non_drm_download_format"
+    if code == "po_token":
+        return "po_token_provider_or_token_flow_error_check_provider_telemetry"
+    return diagnostics.get("rootCauseHint")
+
+
+def _finish_youtube_diagnostics(outcome: str, fallback_error: str | None = None) -> None:
+    """Finalize outcome without replacing an earlier, more informative root cause."""
+    with YOUTUBE_DIAGNOSTICS_LOCK:
+        current = YOUTUBE_DIAGNOSTICS.get("lastErrorCode")
+        YOUTUBE_DIAGNOSTICS["lastOutcome"] = outcome
+        if fallback_error and _youtube_error_priority(fallback_error) > _youtube_error_priority(current):
+            YOUTUBE_DIAGNOSTICS["lastErrorCode"] = fallback_error
+            YOUTUBE_DIAGNOSTICS["lastErrorEvent"] = _youtube_error_event(fallback_error)
+        YOUTUBE_DIAGNOSTICS["updatedAt"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _refresh_youtube_provider_diagnostics(provider: dict) -> None:
+    telemetry = provider.get("telemetry") or {}
+    if not provider.get("telemetryAvailable"):
+        _update_youtube_diagnostics(
+            providerTelemetryAvailable=False,
+            providerRequestCount=None,
+            providerHttpSuccessCount=None,
+            providerHttpFailureCount=None,
+            providerTokenResponseCount=None,
+            providerLastStatusCode=None,
+            providerLastRequestAt=None,
+            providerLastTokenResponseAt=None,
+            providerRequestsThisAttempt=None,
+            providerTokenResponsesThisAttempt=None,
+            providerAttemptEvents=[],
+        )
+        return
+    request_count = int(telemetry.get("requestCount") or 0)
+    token_count = int(telemetry.get("tokenResponseCount") or 0)
+    baseline = int(YOUTUBE_DIAGNOSTICS.get("providerEventBaseline") or 0)
+    events = telemetry.get("events") if isinstance(telemetry.get("events"), list) else None
+    if events is not None:
+        attempt_events = [
+            {
+                "attemptId": YOUTUBE_DIAGNOSTICS.get("attemptId"),
+                "eventId": int(item.get("eventId") or 0),
+                "at": item.get("at"),
+                "statusCode": int(item.get("statusCode") or 0),
+                "outcome": str(item.get("outcome") or "unknown"),
+                "tokenPresent": bool(item.get("tokenPresent")),
+                "elapsedMs": int(item.get("elapsedMs") or 0),
+            }
+            for item in events
+            if isinstance(item, dict) and int(item.get("eventId") or 0) > baseline
+        ]
+        request_delta = len(attempt_events)
+        token_delta = sum(1 for item in attempt_events if item["tokenPresent"])
+    else:
+        # Compatibility with older telemetry proxies: use lifetime counter deltas.
+        attempt_events = []
+        request_delta = max(0, request_count - int(YOUTUBE_DIAGNOSTICS.get("providerRequestBaseline") or 0))
+        token_delta = max(0, token_count - int(YOUTUBE_DIAGNOSTICS.get("providerTokenResponseBaseline") or 0))
+    _update_youtube_diagnostics(
+        providerTelemetryAvailable=True,
+        providerRequestCount=request_count,
+        providerHttpSuccessCount=int(telemetry.get("httpSuccessCount") or 0),
+        providerHttpFailureCount=int(telemetry.get("httpFailureCount") or 0),
+        providerTokenResponseCount=token_count,
+        providerLastStatusCode=telemetry.get("lastStatusCode"),
+        providerLastRequestAt=telemetry.get("lastRequestAt"),
+        providerLastTokenResponseAt=telemetry.get("lastTokenResponseAt"),
+        providerRequestsThisAttempt=request_delta,
+        providerTokenResponsesThisAttempt=token_delta,
+        providerAttemptEvents=attempt_events[-25:],
+        tokenGenerationObserved=(request_delta > 0) or bool(YOUTUBE_DIAGNOSTICS.get("tokenGenerationObserved")),
+    )
+
+
+def _youtube_client_candidates(
+    provider_ready: bool, preferred: str | None = None, wpc_ready: bool = False
+) -> list[str]:
+    candidates = list(YOUTUBE_CLIENT_FALLBACKS)
+    if not (provider_ready or wpc_ready) and "mweb" in candidates:
+        candidates.remove("mweb")
+    for extra in _youtube_extra_clients():
+        if extra not in candidates:
+            candidates.append(extra)
+    if preferred in candidates:
+        candidates.remove(preferred)
+        candidates.insert(0, preferred)
+    return candidates
+
+
+def _get_cached_youtube_client(url: str) -> str | None:
+    with state_lock:
+        cached = youtube_client_cache.get(url)
+        if not cached:
+            return None
+        if cached[1] <= time.time():
+            youtube_client_cache.pop(url, None)
+            return None
+        return cached[0]
+
+
+def _cache_youtube_client(url: str, client: str) -> None:
+    now = time.time()
+    with state_lock:
+        for key, value in list(youtube_client_cache.items()):
+            if value[1] <= now:
+                youtube_client_cache.pop(key, None)
+        youtube_client_cache[url] = (client, now + 900)
+        while len(youtube_client_cache) > 128:
+            youtube_client_cache.pop(next(iter(youtube_client_cache)))
+
+
+def _youtube_should_skip_hls_retry(previous_client: str | None, previous_error: str | None) -> bool:
+    """Do not repeat Safari's same Player API request as an HLS-only strategy."""
+    return previous_client == "web_safari" and previous_error in {
+        "bot_check", "login_required", "http_403", "http_429", "http_5xx", "timeout"
+    }
+
+
+def _youtube_should_fallback(exc: Exception | str) -> bool:
+    lowered = str(exc or "").lower()
+    return any(term in lowered for term in (
+        "sign in to confirm", "confirm you're not a bot", "confirm you’re not a bot",
+        "login_required", "po token", "bgutil", "botguard", "http error 403",
+        "403: forbidden", "no formats", "no video formats",
+        "requested format is not available", "no downloadable formats", "no playable formats", "sabr", "hls", "m3u8",
+        "tidak mengembalikan format", "format yang dapat diunduh", "format non-hls", "berkas media tidak terbentuk",
+        "not embeddable", "embedding disabled", "video unavailable", "this video is not available",
+    ))
+
+
+def _youtube_hls_format_selector(quality: str) -> str:
+    """Prefer a muxed HLS format and never fall back to a silent video-only stream."""
+    height_filter = f"[height<={quality}]" if quality not in {"max", "best"} else ""
+    return (
+        f"best[protocol^=m3u8]{height_filter}[vcodec!=none][acodec!=none]"
+        f"/best[protocol^=hls]{height_filter}[vcodec!=none][acodec!=none]"
+    )
+
+
+def _youtube_info_has_downloadable_formats(
+    info: dict, *, hls_only: bool = False, exclude_hls: bool = False
+) -> bool:
+    formats = _media_formats(info)
+    for item in formats:
+        if not isinstance(item, dict) or item.get("has_drm"):
+            continue
+        protocol = str(item.get("protocol") or "").lower()
+        ext = str(item.get("ext") or "").lower()
+        is_hls = "m3u8" in protocol or "hls" in protocol or ext == "m3u8"
+        if hls_only and not is_hls:
+            continue
+        if exclude_hls and is_hls:
+            continue
+        if any(term in protocol for term in ("mhtml", "sabr")):
+            continue
+        if item.get("url") or item.get("manifest_url"):
+            return True
+    return False
+
+
+def _yt_common_options(platform: str | None = None, youtube_client: str | None = None) -> dict:
     options = {
         "noplaylist": True,
         "quiet": True,
@@ -204,21 +1521,172 @@ def _yt_common_options() -> dict:
     deno_path = shutil.which("deno")
     if deno_path:
         options["js_runtimes"] = {"deno": {"path": deno_path}}
+
+    if platform == "youtube":
+        options.update(YOUTUBE_RETRY_OPTIONS)
+        provider = _youtube_provider_status()
+        wpc = _wpc_status()
+        provider_mode = os.getenv("YOUTUBE_POT_PROVIDER_MODE", "bgutil").strip().lower()
+        wpc_selected = bool(wpc.get("runtimeEnabled") and provider_mode == "wpc")
+        strategy = youtube_client or ("mweb" if (provider.get("ready") or wpc_selected) else "tv_samsung")
+        client = "web_safari" if strategy == "web_safari_hls" else strategy
+        youtube_args = {}
+        # Use one explicit client per Petik attempt. The yt-dlp "default" alias
+        # expands to multiple internal clients, which makes a precise stop on 429
+        # harder to enforce. Petik owns the sequential fallback order instead.
+        if client != "default":
+            youtube_args["player_client"] = [client]
+        youtube_args.update(_youtube_safe_extractor_overrides())
+        extractor_args = {"youtube": youtube_args} if youtube_args else {}
+        if "visitor_data" in youtube_args:
+            extractor_args["youtubetab"] = {"skip": ["webpage"]}
+        if wpc_selected and wpc.get("browserPath"):
+            # WPC is an external yt-dlp PO Token provider; its browser binary is
+            # explicit to avoid relying on environment-specific auto-discovery.
+            extractor_args["youtubepot-wpc"] = {"browser_path": [wpc["browserPath"]]}
+        elif provider.get("ready") and client in YOUTUBE_CLIENTS_WITH_PROVIDER:
+            extractor_args.setdefault("youtube", {})
+            extractor_args["youtubepot-bgutilhttp"] = {"base_url": [provider.get("clientBaseUrl") or provider["baseUrl"]]}
+        proxy = _youtube_proxy()
+        if proxy:
+            options["proxy"] = proxy
+        elif os.getenv("YOUTUBE_FORCE_IPV4", "1").strip() == "1":
+            options["source_address"] = "0.0.0.0"
+        cookie_file = _youtube_cookies_file()
+        if cookie_file:
+            options["cookiefile"] = cookie_file
+        if YOUTUBE_SLEEP_INTERVAL_REQUESTS > 0:
+            options["sleep_interval_requests"] = YOUTUBE_SLEEP_INTERVAL_REQUESTS
+        impersonate = _youtube_impersonate_target()
+        if impersonate:
+            options["impersonate"] = impersonate
+        if extractor_args:
+            options["extractor_args"] = extractor_args
+        options.update({
+            "logger": _YtDlpDiagnosticLogger(client),
+            "verbose": True,
+            # Warnings are routed through the filtered logger above; raw yt-dlp
+            # messages are never copied to Render logs.
+            "no_warnings": False,
+        })
     return options
 
 
 def _extract_info(url: str) -> dict:
-    options = _yt_common_options()
-    options.update({"skip_download": True, "extract_flat": False})
-    with YoutubeDL(options) as ydl:
-        info = ydl.extract_info(url, download=False)
-    if not info:
-        raise RuntimeError("Platform tidak mengembalikan informasi media.")
-    if info.get("_type") == "playlist":
-        entries = [entry for entry in (info.get("entries") or []) if entry]
+    platform = _normalise_and_validate(url)[1]
+    if platform != "youtube":
+        return _extract_info_impl(url)
+    try:
+        with YOUTUBE_ATTEMPT_LOCK:
+            cached = _get_cached_youtube_info(url)
+            if cached is not None:
+                _update_youtube_diagnostics(infoCacheHit=True, lastOutcome="cache-hit", lastStage="inspect_cache")
+                return cached
+            _youtube_request_gate()
+            _log_memory("inspect-start")
+            used = {}
+
+            def _run():
+                used["proxy"] = _youtube_proxy()
+                return _extract_info_impl(url)
+
+            info = _with_youtube_rotation(_run)
+            _log_memory("inspect-done")
+            if isinstance(info, dict):
+                if used.get("proxy"):
+                    info = dict(info)
+                    info["_petik_proxy"] = used["proxy"]
+                _cache_youtube_info(url, info)
+                _remember_youtube_download_info(url, info)
+            return info
+    finally:
+        _cleanup_youtube_cookie_file()
+
+
+def _extract_info_impl(url: str) -> dict:
+    platform = _normalise_and_validate(url)[1]
+    if platform != "youtube":
+        options = _yt_common_options(platform)
+        options.update({"skip_download": True, "extract_flat": False})
+        with YoutubeDL(options) as ydl:
+            info = ydl.extract_info(url, download=False)
+        if not info:
+            raise RuntimeError("Platform tidak mengembalikan informasi media.")
+    else:
+        provider = _youtube_provider_status()
+        _refresh_youtube_provider_diagnostics(provider)
+        preferred = _get_cached_youtube_client(url)
+        wpc_ready = bool(
+            _wpc_status().get("runtimeEnabled")
+            and os.getenv("YOUTUBE_POT_PROVIDER_MODE", "bgutil").strip().lower() == "wpc"
+        )
+        clients = _youtube_client_candidates(bool(provider.get("ready")), preferred, wpc_ready)
+        _begin_youtube_diagnostics_attempt(provider, "attempting")
+        failures = []
+        info = None
+        selected_client = None
+        last_exception = None
+        previous_client = None
+        previous_error_code = None
+        for index, client in enumerate(clients):
+            if client == "web_safari_hls" and _youtube_should_skip_hls_retry(previous_client, previous_error_code):
+                continue
+            _record_youtube_attempt(client, "attempting")
+            _update_youtube_diagnostics(lastStrategy=client)
+            options = _yt_common_options("youtube", client)
+            diagnostic_logger = options.get("logger")
+            options.update({"skip_download": True, "extract_flat": False})
+            try:
+                with YoutubeDL(options) as ydl:
+                    candidate = ydl.extract_info(url, download=False)
+                if not candidate:
+                    raise RuntimeError("YouTube tidak mengembalikan informasi media.")
+                hls_only = client == "web_safari_hls"
+                if hls_only:
+                    has_hls = _youtube_info_has_downloadable_formats(candidate, hls_only=True)
+                    _update_youtube_diagnostics(hlsFormatsObserved=bool(has_hls), lastStrategy=client)
+                    if not has_hls:
+                        raise RuntimeError("web_safari tidak mengembalikan format HLS m3u8.")
+                elif not _youtube_info_has_downloadable_formats(
+                    candidate, exclude_hls=(client == "web_safari")
+                ):
+                    raise RuntimeError(f"YouTube client {client} tidak mengembalikan format non-HLS yang dapat diunduh.")
+                info = candidate
+                selected_client = client
+                _record_youtube_attempt(client, "success")
+                _cache_youtube_client(url, client)
+                break
+            except Exception as exc:
+                last_exception = exc
+                observed_429 = bool(getattr(diagnostic_logger, "http_429_seen", False))
+                code = "http_429" if observed_429 else _youtube_error_code(exc)
+                stage = "http_429" if observed_429 else getattr(diagnostic_logger, "last_stage", None)
+                is_rate_limited = observed_429 or code == "http_429"
+                if is_rate_limited:
+                    _activate_youtube_cooldown(client, stage or "http_429")
+                previous_client, previous_error_code = client, code
+                failures.append(f"{client}:{code}")
+                _record_youtube_attempt(client, "failed", code, stage=stage)
+                if is_rate_limited or index >= len(clients) - 1 or not _youtube_should_fallback(exc):
+                    break
+                _youtube_fallback_pause()
+        if info is None:
+            detail = str(last_exception)[:240] if last_exception else "YouTube tidak mengembalikan media yang dapat diunduh."
+            _finish_youtube_diagnostics(
+                "failed", failures[-1].split(":", 1)[-1] if failures else "unknown"
+            )
+            if any(item.endswith(":http_429") for item in failures):
+                raise RuntimeError(f"YouTube HTTP Error 429: {detail}")
+            raise RuntimeError(f"YouTube gagal pada client yang diuji ({', '.join(failures)}). {detail}")
+        info = dict(info)
+        info["_petik_youtube_client"] = selected_client
+
+    if info.get("_type") in {"playlist", "multi_video"}:
+        entries = [entry for entry in (info.get("entries") or []) if isinstance(entry, dict)]
         if not entries:
             raise RuntimeError("Postingan tidak memiliki media yang bisa diproses.")
-        info = entries[0]
+        info = dict(entries[0])
+        info["_petik_entries"] = entries[:MAX_GALLERY_SOURCE_ITEMS]
     duration = info.get("duration")
     if duration and duration > MAX_DURATION_SECONDS:
         raise RuntimeError(f"Durasi melebihi batas {MAX_DURATION_SECONDS // 60} menit.")
@@ -253,6 +1721,7 @@ def _available_options(info: dict, platform: str) -> tuple[list[dict], list[dict
     has_audio = _codec_present(info.get("acodec"))
     video_extensions = {"mp4", "webm", "mov", "m4v", "mkv", "flv", "3gp"}
     audio_extensions = {"mp3", "m4a", "aac", "wav", "flac", "ogg", "opus", "weba"}
+    image_extensions = {"jpg", "jpeg", "png", "webp", "gif", "avif", "heic"}
     for fmt in formats:
         if _codec_present(fmt.get("acodec")):
             has_audio = True
@@ -265,7 +1734,9 @@ def _available_options(info: dict, platform: str) -> tuple[list[dict], list[dict
     # Infer the media type from its extension only when codec metadata is absent.
     ext = str(info.get("ext") or "").lower()
     if info.get("url") and not has_video and not has_audio:
-        if ext in video_extensions or (not ext and platform != "soundcloud"):
+        if ext in image_extensions:
+            pass
+        elif ext in video_extensions or (not ext and platform not in {"soundcloud", "pinterest"}):
             has_video = True
         elif ext in audio_extensions or platform == "soundcloud":
             has_audio = True
@@ -278,11 +1749,23 @@ def _available_options(info: dict, platform: str) -> tuple[list[dict], list[dict
 
 
 def _safe_preview_url(value) -> str | None:
-    if not isinstance(value, str):
+    """Accept only public HTTP(S) media URLs suitable for browser direct links."""
+    if not isinstance(value, str) or len(value) > 8192:
         return None
     try:
-        parsed = urlparse(value)
-        return value if parsed.scheme in {"http", "https"} and parsed.hostname else None
+        parsed = urlparse(value.strip())
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.password:
+            return None
+        host = parsed.hostname.rstrip(".").lower()
+        if host == "localhost" or host.endswith((".localhost", ".local", ".internal", ".test")):
+            return None
+        try:
+            address = ipaddress.ip_address(host)
+        except ValueError:
+            address = None
+        if address is not None and not address.is_global:
+            return None
+        return value.strip()
     except Exception:
         return None
 
@@ -303,11 +1786,13 @@ def _preview_url(info: dict, platform: str) -> str | None:
             continue
         vcodec, acodec = fmt.get("vcodec"), fmt.get("acodec")
         # "none" berarti pasti tidak ada; None/kosong berarti tidak dilaporkan.
-        if _is_none_codec(vcodec) or _is_none_codec(acodec):
+        # Video-only streams are valid previews (they may be silent in-browser).
+        # Do not reject them merely because the source exposes audio as a separate track.
+        if _is_none_codec(vcodec) or (_is_none_codec(acodec) and platform != "tiktok"):
             continue
         ext = str(fmt.get("ext") or "").lower()
         protocol = str(fmt.get("protocol") or "").lower()
-        if ext in {"m3u8", "mpd"} or "m3u8" in protocol or "dash" in protocol:
+        if ext in {item.lstrip(".") for item in IMAGE_EXTENSIONS} | {"m3u8", "mpd"} or "m3u8" in protocol or "dash" in protocol:
             continue
         known = _codec_present(vcodec) and _codec_present(acodec)
         if not known and ext not in {"mp4", "mov", "m4v", "webm"}:
@@ -322,9 +1807,62 @@ def _preview_url(info: dict, platform: str) -> str | None:
     root_url = _safe_preview_url(info.get("url"))
     ext = str(info.get("ext") or "").lower()
     if root_url and not _is_none_codec(info.get("vcodec")) and not _is_none_codec(info.get("acodec")) \
-            and ext not in {"mp3", "m4a", "aac", "wav", "flac", "ogg", "opus", "m3u8", "mpd"}:
+            and ext not in ({item.lstrip(".") for item in IMAGE_EXTENSIONS} | {"mp3", "m4a", "aac", "wav", "flac", "ogg", "opus", "m3u8", "mpd"}):
         return root_url
     return None
+
+
+def _preview_direct_url(info: dict | None, platform: str) -> str | None:
+    """Return a direct browser preview only when no server-only auth headers are required.
+
+    Native video playback can request byte ranges from the media CDN directly. When
+    extractor metadata says the origin needs cookies, authorization, referer, or
+    origin headers, keep the normal Petik range proxy as the reliable fallback.
+    YouTube remains proxied because its signed/PO-token stream URLs are more fragile.
+    """
+    if not isinstance(info, dict) or platform == "youtube":
+        return None
+    headers = info.get("http_headers") or {}
+    if not isinstance(headers, dict):
+        return None
+    restricted = {"authorization", "cookie", "proxy-authorization", "referer", "origin", "x-csrf-token"}
+    if any(str(key).strip().lower() in restricted for key in headers):
+        return None
+    return _preview_url(info, platform)
+
+
+def _direct_media_urls(info: dict | None, platform: str) -> dict[str, str | None]:
+    """Return independently usable progressive media URLs, even if Petik's save pipeline later fails."""
+    if not isinstance(info, dict):
+        return {"video": None, "audio": None}
+
+    video_url = _preview_url(info, platform)
+    audio_candidates: list[tuple[int, str]] = []
+    audio_extensions = {"mp3", "m4a", "aac", "wav", "flac", "ogg", "opus", "weba", "webm"}
+    for fmt in _media_formats(info):
+        direct = _safe_preview_url(fmt.get("url"))
+        if not direct:
+            continue
+        ext = str(fmt.get("ext") or "").lower()
+        protocol = str(fmt.get("protocol") or "").lower()
+        if ext in {"m3u8", "mpd"} or "m3u8" in protocol or "dash" in protocol:
+            continue
+        acodec, vcodec = fmt.get("acodec"), fmt.get("vcodec")
+        audio_only = _is_none_codec(vcodec) and _codec_present(acodec)
+        if not audio_only and vcodec is None and ext in audio_extensions:
+            audio_only = True
+        if audio_only and (ext in audio_extensions or not ext):
+            rank = 0 if ext in {"mp3", "m4a"} else 1
+            audio_candidates.append((rank, direct))
+
+    if not audio_candidates:
+        root_url = _safe_preview_url(info.get("url"))
+        ext = str(info.get("ext") or "").lower()
+        if root_url and ext in audio_extensions and (info.get("vcodec") is None or _is_none_codec(info.get("vcodec"))):
+            audio_candidates.append((0 if ext in {"mp3", "m4a"} else 1, root_url))
+
+    audio_url = sorted(audio_candidates, key=lambda item: item[0])[0][1] if audio_candidates else None
+    return {"video": video_url, "audio": audio_url}
 
 
 def _safe_thumbnail(info: dict) -> str | None:
@@ -338,30 +1876,2998 @@ def _safe_thumbnail(info: dict) -> str | None:
         return None
 
 
+def _gallery_command() -> str | None:
+    return shutil.which("gallery-dl")
+
+
+def _image_extension_from_url(value: str) -> str | None:
+    """Resolve common image extensions from a CDN path or signed query string."""
+    parsed = urlparse(value)
+    suffix = Path(unquote(parsed.path)).suffix.lower()
+    if suffix in IMAGE_EXTENSIONS:
+        return suffix
+
+    query = parse_qs(parsed.query, keep_blank_values=False)
+    for key in ("format", "fm", "ext", "extension", "image_format", "mime", "mime_type", "content_type", "filename", "file", "name"):
+        for raw in query.get(key, []):
+            candidate = unquote(str(raw)).lower().strip()
+            if "image/" in candidate:
+                candidate = candidate.split("image/", 1)[1].split(";", 1)[0]
+            candidate = candidate.split("?", 1)[0].split("#", 1)[0]
+            ext = Path(candidate).suffix.lower()
+            if ext in IMAGE_EXTENSIONS:
+                return ext
+            candidate = candidate.lstrip(".")
+            if f".{candidate}" in IMAGE_EXTENSIONS:
+                return f".{candidate}"
+            if candidate in {item.lstrip(".") for item in IMAGE_EXTENSIONS}:
+                return f".{candidate}"
+    return None
+
+
+VIDEO_EXTENSIONS = {".mp4", ".m4v", ".mov", ".webm", ".mkv", ".avi", ".3gp", ".ts", ".m3u8", ".mpd"}
+DIRECT_VIDEO_EXTENSIONS = VIDEO_EXTENSIONS - {".ts", ".m3u8", ".mpd"}
+
+
+def _is_direct_video_url(value: str) -> bool:
+    extension = _video_extension_from_url(value)
+    return extension in DIRECT_VIDEO_EXTENSIONS if extension else False
+
+
+def _video_extension_from_url(value: str) -> str | None:
+    try:
+        parsed = urlparse(value)
+        suffix = Path(unquote(parsed.path)).suffix.lower()
+        if suffix in VIDEO_EXTENSIONS:
+            return suffix
+        query = parse_qs(parsed.query, keep_blank_values=False)
+        for key in ("format", "fm", "ext", "extension", "mime", "mime_type", "content_type", "filename", "file", "name"):
+            for raw in query.get(key, []):
+                token = unquote(str(raw)).lower().strip().split(";", 1)[0]
+                if token.startswith("video/"):
+                    token = token.split("/", 1)[1]
+                if token in {item.lstrip(".") for item in VIDEO_EXTENSIONS}:
+                    return f".{token}"
+                suffix = Path(token.split("?", 1)[0]).suffix.lower()
+                if suffix in VIDEO_EXTENSIONS:
+                    return suffix
+    except Exception:
+        return None
+    return None
+
+
+def _audio_extension_from_url(value: str) -> str | None:
+    try:
+        parsed = urlparse(value)
+        suffix = Path(unquote(parsed.path)).suffix.lower()
+        if suffix in AUDIO_EXTENSIONS:
+            return suffix
+        query = parse_qs(parsed.query, keep_blank_values=False)
+        for key in ("format", "fm", "ext", "extension", "mime", "mime_type", "content_type", "filename", "file", "name"):
+            for raw in query.get(key, []):
+                token = unquote(str(raw)).lower().strip().split(";", 1)[0]
+                if token.startswith("audio/"):
+                    token = token.split("/", 1)[1]
+                if token in {item.lstrip(".") for item in AUDIO_EXTENSIONS}:
+                    return f".{token}"
+                candidate = Path(token.split("?", 1)[0]).suffix.lower()
+                if candidate in AUDIO_EXTENSIONS:
+                    return candidate
+    except Exception:
+        return None
+    return None
+
+
+def _media_url_key(value: str) -> str:
+    parsed = urlparse(value)
+    return f"{(parsed.hostname or '').lower()}{unquote(parsed.path).lower()}"
+
+
+def _normalise_media_items(items: list[dict]) -> list[dict]:
+    """Merge extractor manifests, deduplicate CDN URLs and assign stable ordered IDs."""
+    unique: dict[str, dict] = {}
+    for item in items:
+        if not isinstance(item, dict) or not isinstance(item.get("url"), str):
+            continue
+        item_type = item.get("type") or ("video" if item.get("kind") == "video" else "audio" if item.get("kind") == "audio" else "photo")
+        if item_type not in {"photo", "video", "audio"}:
+            continue
+        value = item["url"]
+        if urlparse(value).scheme != "https" or not _safe_preview_url(value):
+            continue
+        key = _media_url_key(value)
+        if key not in unique:
+            unique[key] = {**item, "type": item_type, "kind": "video" if item_type == "video" else "audio" if item_type == "audio" else "image"}
+        else:
+            old = unique[key]
+            if not old.get("thumbnail") and item.get("thumbnail"):
+                old["thumbnail"] = item["thumbnail"]
+            if not old.get("duration") and item.get("duration"):
+                old["duration"] = item["duration"]
+    ordered = sorted(unique.values(), key=lambda item: int(item.get("sourceIndex") or item.get("id") or 999999))
+    result: list[dict] = []
+    counters = {"photo": 0, "video": 0, "audio": 0}
+    for index, item in enumerate(ordered[:MAX_GALLERY_ITEMS], 1):
+        item_type = item["type"]
+        counters[item_type] += 1
+        prefix = {"video": "video", "audio": "audio", "photo": "foto"}[item_type]
+        extension = str(item.get("extension") or {"video": "mp4", "audio": "m4a", "photo": "jpg"}[item_type]).lstrip(".")
+        item["kind"] = "video" if item_type == "video" else "audio" if item_type == "audio" else "image"
+        item["id"] = index
+        item["index"] = index
+        item["extension"] = extension
+        item["filename"] = f"{prefix}-{counters[item_type]:03d}.{extension}"
+        item["label"] = f"{prefix.title()} {counters[item_type]}"
+        item["directUrl"] = _safe_preview_url(item.get("directUrl")) or item["url"]
+        result.append(item)
+    return result
+
+
+def _media_photo_alias(items: list[dict]) -> list[dict]:
+    """Legacy photoItems contract: photo-only IDs remain compact and sequential."""
+    photos = [dict(item) for item in items if item.get("type") == "photo"]
+    for index, item in enumerate(photos, 1):
+        item["mediaIndex"] = item.get("id")
+        item["id"] = index
+        item["label"] = f"Foto {index}"
+        item["filename"] = f"foto-{index:03d}.{item.get('extension') or 'jpg'}"
+    return photos
+
+
+def _parse_gallery_media_urls(output: str) -> list[dict]:
+    """Parse ordered gallery-dl URLs for supported image, video and audio attachments."""
+    found: list[dict] = []
+    seen: set[str] = set()
+    source_index = 0
+    for raw in (output or "").splitlines():
+        value = raw.strip().strip('"').strip("'")
+        if not value.startswith(("https://", "http://")):
+            continue
+        source_index += 1
+        if source_index > MAX_GALLERY_SOURCE_ITEMS:
+            break
+        try:
+            parsed = urlparse(value)
+            if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
+                continue
+            image_ext = _image_extension_from_url(value)
+            video_ext = _video_extension_from_url(value)
+            audio_ext = _audio_extension_from_url(value)
+            if image_ext:
+                item_type, suffix = "photo", image_ext
+            elif video_ext and video_ext not in {".m3u8", ".mpd", ".ts"}:
+                item_type, suffix = "video", video_ext
+            elif audio_ext:
+                item_type, suffix = "audio", audio_ext
+            else:
+                continue
+            key = _media_url_key(value)
+            if key in seen:
+                continue
+            seen.add(key)
+            prefix = {"video": "video", "audio": "audio", "photo": "foto"}[item_type]
+            count = sum(1 for item in found if item["type"] == item_type) + 1
+            filename = Path(unquote(parsed.path)).name
+            if not Path(filename).suffix:
+                filename = f"{prefix}-{count:03d}{suffix}"
+            found.append({
+                "id": len(found) + 1, "sourceIndex": source_index, "type": item_type,
+                "kind": "video" if item_type == "video" else "audio" if item_type == "audio" else "image", "url": value, "directUrl": value,
+                "thumbnail": value if item_type == "photo" else None, "extension": suffix.lstrip("."),
+                "filename": filename[:160], "label": f"{prefix.title()} {count}",
+            })
+        except Exception:
+            continue
+        if len(found) >= MAX_GALLERY_ITEMS:
+            break
+    return _normalise_media_items(found)
+
+
+def _parse_gallery_urls(output: str) -> list[dict]:
+    """Legacy photo-only parser retaining gallery-dl's original source numbers."""
+    media = _parse_gallery_media_urls(output)
+    photos = [dict(item) for item in media if item.get("type") == "photo"]
+    for item in photos:
+        item["id"] = int(item.get("sourceIndex") or item.get("id") or 0)
+        item["kind"] = "image"
+        item.pop("type", None)
+    return photos
+
+
+def _gallery_list_media(url: str, platform: str) -> list[dict]:
+    """Enumerate one ordered, mixed gallery-dl manifest for a public post."""
+    if platform not in GALLERY_PLATFORMS:
+        return []
+    executable = _gallery_command()
+    if not executable:
+        return []
+    command = [executable, "--config-ignore", "--no-input", "--no-colors", "--quiet",
+               "--range", f"1-{MAX_GALLERY_SOURCE_ITEMS}", "--get-urls", "--", url]
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8",
+                                errors="replace", timeout=40, check=False)
+        if result.returncode not in (0, 1):
+            detail = (result.stderr or result.stdout or "").strip().splitlines()
+            if detail:
+                print(f"[gallery-dl:{platform}] {detail[-1][:300]}")
+            return []
+        return _parse_gallery_media_urls(result.stdout)
+    except subprocess.TimeoutExpired:
+        print(f"[gallery-dl:{platform}] timeout after 40 seconds")
+        return []
+    except OSError as exc:
+        print(f"[gallery-dl:{platform}] unavailable: {exc}")
+        return []
+
+
+def _gallery_list_images(url: str, platform: str) -> list[dict]:
+    """Backward-compatible photo-only view over the ordered mixed manifest."""
+    return [dict(item) for item in _gallery_list_media(url, platform) if item.get("type") == "photo"]
+
+
+def _gallery_list_videos(url: str, platform: str) -> list[dict]:
+    """Backward-compatible video-only view over the ordered mixed manifest."""
+    return [dict(item) for item in _gallery_list_media(url, platform) if item.get("type") == "video"]
+
+
+def _gallery_source_indices(media_items: list[dict], selected_ids: list[int]) -> list[int]:
+    """Translate UI's sequential mixed-media IDs to gallery-dl's source item numbers."""
+    lookup = {int(item.get("id")): int(item.get("sourceIndex") or item.get("id"))
+              for item in media_items if isinstance(item, dict) and item.get("id") is not None}
+    if any(item_id not in lookup for item_id in selected_ids):
+        raise RuntimeError("Pilihan media tidak cocok dengan daftar sumber. Ambil ulang tautannya.")
+    return [lookup[item_id] for item_id in selected_ids]
+
+
+def _gallery_dl_indices_for_items(url: str, platform: str, selected_items: list[dict]) -> list[int]:
+    """Map selected CDN objects back to gallery-dl item numbers for safe fallback."""
+    manifest = _gallery_list_media(url, platform)
+    by_url = {_media_url_key(str(item.get("url") or "")): int(item.get("sourceIndex") or item.get("id") or 0)
+              for item in manifest}
+    mapped = []
+    for item in selected_items:
+        key = _media_url_key(str(item.get("url") or ""))
+        source_index = by_url.get(key)
+        if not source_index:
+            raise RuntimeError("Extractor cadangan tidak menemukan media terpilih yang sama. Ambil ulang tautannya.")
+        mapped.append(source_index)
+    return mapped
+
+
+def _gallery_download_failures(media_items: list[dict], selected_ids: list[int], source_indices: list[int], files: list[Path]) -> list[dict]:
+    """Report partial gallery-dl results by matching the source number in each filename."""
+    downloaded_sources: set[int] = set()
+    for file_path in files:
+        match = re.match(r"^0*(\d+)(?:[._-]|$)", file_path.name)
+        if match:
+            downloaded_sources.add(int(match.group(1)))
+    by_id = {int(item.get("id")): item for item in media_items
+             if isinstance(item, dict) and item.get("id") is not None}
+    failures: list[dict] = []
+    for media_id, source_index in zip(selected_ids, source_indices):
+        if source_index in downloaded_sources:
+            continue
+        item = by_id.get(media_id, {})
+        media_type = item.get("type") or ("video" if item.get("kind") == "video" else "photo")
+        failures.append({
+            "id": media_id,
+            "type": media_type,
+            "message": "Extractor tidak mengembalikan berkas untuk item ini.",
+        })
+    return failures
+
+def _safe_social_media_url(value: str) -> bool:
+    try:
+        parsed = urlparse(value)
+        host = (parsed.hostname or "").lower().rstrip(".")
+        return bool(
+            parsed.scheme == "https" and host and not parsed.username and not parsed.password
+            and any(host.endswith(suffix) for suffix in SOCIAL_MEDIA_SUFFIXES)
+            and (parsed.port is None or parsed.port == 443)
+        )
+    except Exception:
+        return False
+
+
+PINTEREST_MEDIA_HOSTS = {"pinimg.com"}
+REDDIT_MEDIA_HOSTS = {"v.redd.it", "i.redd.it", "preview.redd.it", "external-preview.redd.it", "redditmedia.com"}
+
+
+def _safe_hosted_media_url(value: str, allowed_hosts: set[str]) -> bool:
+    try:
+        parsed = urlparse(value)
+        host = (parsed.hostname or "").lower().rstrip(".")
+        return bool(
+            parsed.scheme == "https" and host and not parsed.username and not parsed.password
+            and any(host == suffix or host.endswith("." + suffix) for suffix in allowed_hosts)
+            and (parsed.port is None or parsed.port == 443)
+        )
+    except Exception:
+        return False
+
+
+def _safe_pinterest_media_url(value: str) -> bool:
+    return _safe_hosted_media_url(value, PINTEREST_MEDIA_HOSTS)
+
+
+def _safe_reddit_media_url(value: str) -> bool:
+    return _safe_hosted_media_url(value, REDDIT_MEDIA_HOSTS)
+
+
+@contextmanager
+def _safe_hosted_media_stream(client: httpx.Client, url: str, validator):
+    """Stream approved public CDN URLs and validate every redirect target."""
+    current = url
+    for _ in range(5):
+        if not validator(current):
+            raise RuntimeError("Alamat CDN media tidak lolos pemeriksaan keamanan.")
+        with client.stream("GET", current) as response:
+            if response.status_code in (301, 302, 303, 307, 308):
+                location = response.headers.get("location")
+                if not location:
+                    raise RuntimeError("CDN mengirim pengalihan tanpa alamat tujuan.")
+                target = urljoin(current, location)
+                if not validator(target):
+                    raise RuntimeError("Pengalihan CDN ke host di luar daftar aman ditolak.")
+                current = target
+                continue
+            if not validator(str(response.url)):
+                raise RuntimeError("Host CDN tujuan tidak termasuk daftar aman.")
+            yield response
+            return
+    raise RuntimeError("Terlalu banyak pengalihan dari CDN media.")
+
+
+def _instagram_shortcode_to_media_id(shortcode: str) -> str:
+    """Convert an Instagram shortcode to its numeric media ID (base64 alphabet)."""
+    if len(shortcode) > 28:
+        shortcode = shortcode[:-28]
+    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    value = 0
+    for char in shortcode:
+        try:
+            digit = alphabet.index(char)
+        except ValueError as exc:
+            raise ValueError("Kode postingan Instagram tidak valid.") from exc
+        value = value * 64 + digit
+    if value <= 0:
+        raise ValueError("Kode postingan Instagram tidak valid.")
+    return str(value)
+
+
+def _instagram_best_image(node: dict) -> str | None:
+    image_url = node.get("display_url") or node.get("display_src") or node.get("thumbnail_src")
+    if isinstance(image_url, str) and _safe_social_media_url(image_url):
+        return image_url
+    versions = node.get("image_versions2")
+    candidates = versions.get("candidates") if isinstance(versions, dict) else []
+    if not isinstance(candidates, list):
+        candidates = []
+    candidates = [item for item in candidates if isinstance(item, dict)
+                  and isinstance(item.get("url"), str) and _safe_social_media_url(item["url"])]
+    resources = node.get("display_resources")
+    if not candidates and isinstance(resources, list):
+        candidates = [{"url": item.get("src"), "width": item.get("config_width") or item.get("width") or 0,
+                       "height": item.get("config_height") or item.get("height") or 0}
+                      for item in resources if isinstance(item, dict) and isinstance(item.get("src"), str)
+                      and _safe_social_media_url(item["src"])]
+    best = max(candidates, key=lambda item: int(item.get("width") or 0) * int(item.get("height") or 0)) if candidates else None
+    return best.get("url") if best else None
+
+
+def _instagram_best_video(node: dict) -> str | None:
+    candidates = node.get("video_versions")
+    if isinstance(candidates, list):
+        candidates = [item for item in candidates if isinstance(item, dict)
+                      and isinstance(item.get("url"), str) and _safe_social_media_url(item["url"])
+                      and _is_direct_video_url(item["url"])]
+        best = max(candidates, key=lambda item: (
+            int(item.get("width") or 0) * int(item.get("height") or 0),
+            int(item.get("type") or 0), int(item.get("bitrate") or 0)
+        )) if candidates else None
+        if best:
+            return best["url"]
+    for key in ("video_url", "url"):
+        value = node.get(key)
+        if isinstance(value, str) and _safe_social_media_url(value) and _is_direct_video_url(value):
+            return value
+    return None
+
+
+def _instagram_media_items(media: dict | list) -> list[dict]:
+    """Normalize logged-out Instagram post/carousel data without dropping videos."""
+    if isinstance(media, list):
+        nodes = media
+    elif isinstance(media, dict) and isinstance(media.get("carousel_media"), list):
+        nodes = media["carousel_media"]
+    else:
+        sidecar = media.get("edge_sidecar_to_children") if isinstance(media, dict) else None
+        edges = sidecar.get("edges") if isinstance(sidecar, dict) else None
+        nodes = [edge.get("node") for edge in edges if isinstance(edge, dict) and isinstance(edge.get("node"), dict)] if isinstance(edges, list) else [media]
+
+    items: list[dict] = []
+    seen: set[str] = set()
+    for source_index, node in enumerate(nodes, 1):
+        if not isinstance(node, dict):
+            continue
+        is_video = (node.get("is_video") is True or str(node.get("media_type") or "") == "2"
+                    or bool(node.get("video_versions") or node.get("video_url")))
+        if is_video:
+            media_url = _instagram_best_video(node)
+            if not media_url:
+                # A video poster is decorative; do not expose it as a photo.
+                continue
+            extension = _video_extension_from_url(media_url) or ".mp4"
+            thumbnail = _instagram_best_image(node) or node.get("thumbnail_url")
+            item_type = "video"
+        else:
+            media_url = _instagram_best_image(node)
+            if not media_url:
+                continue
+            extension = _image_extension_from_url(media_url) or ".jpg"
+            thumbnail = media_url
+            item_type = "photo"
+        canonical = _media_url_key(media_url)
+        if canonical in seen:
+            continue
+        seen.add(canonical)
+        count = sum(1 for item in items if item["type"] == item_type) + 1
+        prefix = "video" if item_type == "video" else "foto"
+        filename = f"{prefix}-{count:03d}{extension}"
+        items.append({
+            "id": len(items) + 1, "sourceIndex": source_index, "type": item_type,
+            "kind": "video" if item_type == "video" else "image",
+            "url": media_url, "directUrl": media_url,
+            "thumbnail": thumbnail if isinstance(thumbnail, str) and _safe_social_media_url(thumbnail) else None,
+            "extension": extension.lstrip("."), "filename": filename,
+            "label": f"{prefix.title()} {count}",
+            "duration": node.get("video_duration") or node.get("duration") if item_type == "video" else None,
+        })
+        if len(items) >= MAX_GALLERY_ITEMS:
+            break
+    return items
+
+
+def _instagram_photo_items(media: dict | list) -> list[dict]:
+    """Backward-compatible photo-only view of the Instagram mixed-media parser."""
+    photos = [dict(item) for item in _instagram_media_items(media) if item.get("type") == "photo"]
+    for index, item in enumerate(photos, 1):
+        item["mediaIndex"] = item.get("id")
+        item["id"] = index
+        item["label"] = f"Foto {index}"
+        item["filename"] = f"foto-{index:03d}.{item.get('extension') or 'jpg'}"
+    return photos
+
+
+def _instagram_find_product_info(root: object) -> dict | list | None:
+    """Walk Instagram page JSON and locate the logged-out product payload."""
+    stack = [root]
+    visited = 0
+    while stack and visited < 200_000:
+        value = stack.pop()
+        visited += 1
+        if isinstance(value, dict):
+            media = value.get("xig_polaris_media")
+            if isinstance(media, dict):
+                product = media.get("if_not_gated_logged_out")
+                if isinstance(product, (dict, list)):
+                    return product
+            # Legacy/older page JSON variants.
+            for key in ("xdt_shortcode_media", "shortcode_media"):
+                candidate = value.get(key)
+                if isinstance(candidate, dict):
+                    return candidate
+            stack.extend(value.values())
+        elif isinstance(value, list):
+            stack.extend(value)
+    return None
+
+
+
+def _is_meta_page_url(value: str, platform: str) -> bool:
+    try:
+        parsed = urlparse(value)
+        host = (parsed.hostname or "").lower().rstrip(".")
+        if parsed.scheme != "https" or not host or parsed.username or parsed.password or parsed.port not in (None, 443):
+            return False
+        if platform == "instagram":
+            return host == "instagram.com" or host.endswith(".instagram.com")
+        return host in {"facebook.com", "fb.com", "fb.watch", "fb.me"} or host.endswith(".facebook.com")
+    except Exception:
+        return False
+
+
+def _curl_meta_page_get(session, url: str, *, headers: dict, timeout: int, platform: str, params: dict | None = None):
+    """Fetch an Instagram/Facebook page while restricting redirects to that platform."""
+    current = url
+    current_params = params
+    for _ in range(5):
+        if not _is_meta_page_url(current, platform):
+            raise RuntimeError("Pengalihan halaman Meta ke host di luar platform ditolak.")
+        response = session.get(current, headers=headers, timeout=timeout, params=current_params, allow_redirects=False)
+        current_params = None
+        if response.status_code in (301, 302, 303, 307, 308):
+            location = getattr(response, "headers", {}).get("location")
+            if not location:
+                raise RuntimeError("Halaman Meta mengirim pengalihan tanpa alamat tujuan.")
+            target = urljoin(current, location)
+            if not _is_meta_page_url(target, platform):
+                raise RuntimeError("Pengalihan halaman Meta ke host di luar platform ditolak.")
+            current = target
+            continue
+        final_url = str(getattr(response, "url", current))
+        if not _is_meta_page_url(final_url, platform):
+            raise RuntimeError("Host akhir halaman Meta tidak termasuk daftar yang diizinkan.")
+        return response
+    raise RuntimeError("Terlalu banyak pengalihan halaman Meta.")
+
+def _instagram_public_media(url: str) -> list[dict]:
+    """Best-effort logged-out Instagram resolver returning ordered photos and videos."""
+    if not HAS_CURL_CFFI or curl_requests is None:
+        return []
+    match = re.search(r"instagram\.com/(?:p|reel|tv)/([A-Za-z0-9_-]+)", url)
+    if not match:
+        return []
+    shortcode = match.group(1)
+    try:
+        media_id = _instagram_shortcode_to_media_id(shortcode)
+    except ValueError:
+        return []
+
+    session = None
+    try:
+        # curl_cffi accepts impersonation in Session(...); assigning a property later
+        # does not configure the underlying TLS/browser fingerprint.
+        session = curl_requests.Session(impersonate="chrome")
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            "Accept": "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.9",
+        }
+        home = _curl_meta_page_get(session, "https://www.instagram.com/", headers=headers, timeout=14, platform="instagram")
+        home_html = str(getattr(home, "text", "") or "")
+        page = _curl_meta_page_get(session, url, headers=headers, timeout=14, platform="instagram")
+        if page.status_code != 200:
+            print(f"[instagram-public-gallery] post page HTTP {page.status_code}")
+            return []
+        page_html = str(getattr(page, "text", "") or "")
+        combined_html = home_html + "\n" + page_html
+
+        # The current logged-out query initializes its LSD token on the home page.
+        lsd = ""
+        eqmc = re.search(r'<script\b[^>]*\bid=["\']__eqmc["\'][^>]*>(.*?)</script>', combined_html, re.I | re.S)
+        if eqmc:
+            try:
+                eqmc_data = json.loads(eqmc.group(1))
+                lsd = str(eqmc_data.get("l") or "") if isinstance(eqmc_data, dict) else ""
+            except Exception:
+                pass
+        if not lsd:
+            lsd_match = re.search(r'\["LSD",\[\],\{"token":"([^"\\]+)', combined_html)
+            lsd = lsd_match.group(1) if lsd_match else ""
+
+        try:
+            csrf = session.cookies.get("csrftoken")
+        except Exception:
+            csrf = None
+        api_check = None
+        try:
+            api_check = _curl_meta_page_get(
+                session,
+                "https://www.instagram.com/api/v1/web/get_ruling_for_content/",
+                params={"content_type": "MEDIA", "target_id": media_id},
+                headers={**headers, "X-IG-App-ID": "936619743392459", "X-ASBD-ID": "359341",
+                         "X-IG-WWW-Claim": "0", "Origin": "https://www.instagram.com", "Referer": url}, timeout=12, platform="instagram",
+            )
+        except Exception as exc:
+            print(f"[instagram-public-gallery] access check: {str(exc)[:180]}")
+        if api_check is not None and api_check.status_code == 200:
+            try:
+                if (api_check.json() or {}).get("status") != "ok":
+                    csrf = None
+            except Exception:
+                csrf = None
+
+        if lsd:
+            try:
+                response = session.post(
+                    "https://www.instagram.com/api/graphql",
+                    data={
+                        "lsd": lsd,
+                        "fb_api_caller_class": "RelayModern",
+                        "fb_api_req_friendly_name": "PolarisLoggedOutDesktopWWWPostRootContentQuery",
+                        "server_timestamps": "true",
+                        "variables": json.dumps({"media_id": media_id}, separators=(",", ":")),
+                        "doc_id": INSTAGRAM_GRAPHQL_DOC_ID,
+                    },
+                    headers={
+                        **headers,
+                        "X-IG-App-ID": "936619743392459",
+                        "X-ASBD-ID": "359341",
+                        "X-IG-WWW-Claim": "0",
+                        "Origin": "https://www.instagram.com",
+                        "X-FB-Friendly-Name": "PolarisLoggedOutDesktopWWWPostRootContentQuery",
+                        "X-CSRFToken": csrf or "",
+                        "X-FB-LSD": lsd,
+                        "X-Requested-With": "XMLHttpRequest",
+                        "Referer": url,
+                        "Accept": "*/*",
+                    }, timeout=14, allow_redirects=False,
+                )
+                if response.status_code == 200 and _is_meta_page_url(str(getattr(response, "url", "https://www.instagram.com/api/graphql")), "instagram"):
+                    payload = response.json()
+                    product = _instagram_find_product_info(payload)
+                    if product:
+                        media_items = _instagram_media_items(product)
+                        if media_items:
+                            return media_items
+            except Exception as exc:
+                print(f"[instagram-public-gallery] GraphQL: {str(exc)[:240]}")
+
+        # The page itself can contain the same prefetched JSON when GraphQL is disabled.
+        for raw_json in re.findall(r'<script\b[^>]*\bdata-sjs[^>]*>(\{.+?\})</script>', page_html, re.I | re.S):
+            try:
+                product = _instagram_find_product_info(json.loads(html_lib.unescape(raw_json)))
+                if product:
+                    media_items = _instagram_media_items(product)
+                    if media_items:
+                        return media_items
+            except Exception:
+                continue
+        print("[instagram-public-gallery] no public mixed-media payload was exposed")
+        return []
+    except Exception as exc:
+        print(f"[instagram-public-gallery] {str(exc)[:240]}")
+        return []
+    finally:
+        try:
+            if session is not None:
+                session.close()
+        except Exception:
+            pass
+
+
+def _instagram_public_gallery(url: str) -> list[dict]:
+    """Backward-compatible Instagram photo-only gallery resolver."""
+    return [item for item in _instagram_public_media(url) if item.get("type") == "photo"]
+
+
+def _facebook_target_ids(value: str) -> set[str]:
+    """Return post/photo identifiers explicitly present in a Facebook URL."""
+    try:
+        parsed = urlparse(value)
+    except Exception:
+        return set()
+    query = parse_qs(parsed.query, keep_blank_values=False)
+    identifiers: set[str] = set()
+    for key in ("fbid", "story_fbid", "post_id", "video_id", "media_id", "photo_id", "v"):
+        for item in query.get(key, []):
+            item = str(item).strip()
+            if item and len(item) <= 160:
+                identifiers.add(item)
+    parts = [part for part in parsed.path.split("/") if part]
+    for index, part in enumerate(parts[:-1]):
+        if part.lower() in {"posts", "videos", "photos", "permalink", "reel", "reels"}:
+            candidate = parts[index + 1].split("?", 1)[0]
+            if candidate and len(candidate) <= 160:
+                identifiers.add(candidate)
+    return identifiers
+
+
+def _facebook_photo_url_from_node(node: dict) -> str | None:
+    """Read only the image URL belonging to a structured Facebook Photo node."""
+    image = node.get("image")
+    candidates = []
+    if isinstance(image, dict):
+        candidates.extend([image.get("uri"), image.get("url"), image.get("src")])
+    elif isinstance(image, str):
+        candidates.append(image)
+    for key in ("photo_image", "thumbnail", "preferred_thumbnail"):
+        value = node.get(key)
+        if isinstance(value, dict):
+            candidates.extend([value.get("uri"), value.get("url"), value.get("src")])
+        elif isinstance(value, str):
+            candidates.append(value)
+    for value in candidates:
+        if isinstance(value, str) and _safe_social_media_url(value) and _image_extension_from_url(value):
+            return value
+    return None
+
+
+def _facebook_collect_target_attachment_photos(target: dict) -> list[str]:
+    """Walk only the attachment subtree of a URL-matched post/photo object."""
+    relation_keys = {
+        "attachments", "all_subattachments", "nodes", "edges", "media", "attachment",
+        "style_type_renderer", "styles", "target", "target_group", "comet_sections",
+        "content", "story", "attached_story", "image", "photo",
+    }
+    photos: list[str] = []
+    seen: set[str] = set()
+    stack: list[object] = [target]
+    visited = 0
+    while stack and visited < 100_000 and len(photos) < MAX_GALLERY_ITEMS:
+        value = stack.pop()
+        visited += 1
+        if isinstance(value, dict):
+            typename = str(value.get("__typename") or "")
+            is_photo = typename == "Photo" or value.get("__isMedia") == "Photo"
+            if is_photo:
+                image_url = _facebook_photo_url_from_node(value)
+                if image_url:
+                    canonical = image_url.split("?", 1)[0]
+                    if canonical not in seen:
+                        seen.add(canonical)
+                        photos.append(image_url)
+                continue
+            for key in relation_keys:
+                child = value.get(key)
+                if isinstance(child, (dict, list)):
+                    stack.append(child)
+        elif isinstance(value, list):
+            stack.extend(value)
+    return list(reversed(photos))
+
+
+def _facebook_photo_items_from_html(page_html: str, source_url: str | None = None) -> list[dict]:
+    """Extract only post-scoped Facebook photos; never scrape arbitrary page CDN URLs.
+
+    Open Graph images are authoritative for the requested page. Additional album
+    images are accepted only from a structured Photo attachment subtree whose
+    owning post/photo identifier matches the supplied URL or its canonical og:url.
+    Broad URL harvesting is intentionally forbidden because Facebook pages also
+    embed recommendations, profile pictures, reaction assets, and unrelated cards.
+    """
+    if not isinstance(page_html, str) or not page_html:
+        return []
+    html_text = html_lib.unescape(page_html)
+    html_text = (html_text.replace(r"\/", "/").replace(r"\u0026", "&")
+                 .replace(r"\u003d", "=").replace(r"\u003A", ":").replace(r"\u003a", ":"))
+
+    target_ids = _facebook_target_ids(source_url or "")
+    candidates: list[str] = []
+    canonical_urls: list[str] = []
+    meta_entries: list[tuple[str, str]] = []
+
+    for tag in re.findall(r"<meta\b[^>]*>", html_text, re.I):
+        prop = re.search(r"\b(?:property|name)\s*=\s*([\"'])(.*?)\1", tag, re.I)
+        content = re.search(r"\bcontent\s*=\s*([\"'])(.*?)\1", tag, re.I)
+        if not (prop and content):
+            continue
+        meta_name = prop.group(2).lower()
+        meta_value = html_lib.unescape(content.group(2)).replace("&amp;", "&")
+        meta_entries.append((meta_name, meta_value))
+        if meta_name in {"og:url", "twitter:url"}:
+            canonical_urls.append(meta_value)
+
+    source_parsed = urlparse(source_url or "")
+    source_query = parse_qs(source_parsed.query)
+    is_video_page = (
+        source_parsed.path.lower().startswith(("/watch", "/video.php"))
+        or "/videos/" in source_parsed.path.lower()
+        or bool(source_query.get("v") or source_query.get("video_id"))
+        or any(name in {"og:video", "og:video:url", "og:video:secure_url", "twitter:player"}
+               for name, _value in meta_entries)
+        or any(name == "og:type" and value.lower().startswith("video") for name, value in meta_entries)
+    )
+    for meta_name, meta_value in meta_entries:
+        if meta_name in {"og:image", "og:image:url", "twitter:image"} and not is_video_page:
+            candidates.append(meta_value)
+
+    for canonical_url in canonical_urls:
+        target_ids.update(_facebook_target_ids(canonical_url))
+
+    # Search only JSON script payloads, then bind photo nodes to a post/photo object
+    # that carries an identifier found in the requested URL. Do not scrape all URLs.
+    script_pattern = re.compile(
+        r"<script\b(?=[^>]*(?:\btype\s*=\s*[\"']application/json[\"']|\bdata-sjs\b))[^>]*>(.*?)</script>",
+        re.I | re.S,
+    )
+    id_keys = ("id", "post_id", "postID", "story_id", "story_fbid", "legacy_story_id", "top_level_post_id", "fbid")
+    for script in script_pattern.finditer(html_text):
+        raw = script.group(1).strip()
+        if raw.startswith("for (;;);"):
+            raw = raw[len("for (;;);"):]
+        try:
+            root = json.loads(raw)
+        except Exception:
+            continue
+        stack = [root]
+        visited = 0
+        while stack and visited < 200_000:
+            value = stack.pop()
+            visited += 1
+            if isinstance(value, dict):
+                values = {str(value.get(key)).strip() for key in id_keys if value.get(key) is not None}
+                if target_ids and values.intersection(target_ids):
+                    candidates.extend(_facebook_collect_target_attachment_photos(value))
+                # Broad traversal is used only to locate the target's ID-bearing
+                # node; actual media collection remains restricted to that node's
+                # attachment subtree above.
+                stack.extend(child for child in value.values() if isinstance(child, (dict, list)))
+            elif isinstance(value, list):
+                stack.extend(value)
+
+    photos: list[dict] = []
+    seen: set[str] = set()
+    for value in candidates:
+        value = str(value).replace("&amp;", "&").strip()
+        if not _safe_social_media_url(value):
+            continue
+        suffix = _image_extension_from_url(value)
+        if not suffix:
+            continue
+        parsed = urlparse(value)
+        dedupe = f"{(parsed.hostname or '').lower()}{unquote(parsed.path).lower()}"
+        if dedupe in seen:
+            continue
+        seen.add(dedupe)
+        filename = Path(unquote(parsed.path)).name
+        if not Path(filename).suffix:
+            filename = f"foto-{len(photos) + 1:03d}{suffix}"
+        photos.append({
+            "id": len(photos) + 1, "url": value, "thumbnail": value,
+            "extension": suffix.lstrip("."), "filename": filename[:160],
+            "label": f"Foto {len(photos) + 1}", "kind": "image",
+        })
+        if len(photos) >= MAX_GALLERY_ITEMS:
+            break
+    return photos
+
+def _facebook_public_gallery(url: str) -> list[dict]:
+    """Best-effort logged-out Facebook post/photo page parser; no account cookies."""
+    if not HAS_CURL_CFFI or curl_requests is None:
+        return []
+    session = None
+    try:
+        session = curl_requests.Session(impersonate="chrome")
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            "Accept": "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.9",
+        }
+        response = _curl_meta_page_get(session, url, headers=headers, timeout=16, platform="facebook")
+        final_url = str(getattr(response, "url", url))
+        if response.status_code != 200:
+            print(f"[facebook-public-gallery] page HTTP {response.status_code}")
+            return []
+        page_html = str(getattr(response, "text", "") or "")
+        if "login/?" in final_url.lower() or "login" in page_html[:5000].lower() and "og:image" not in page_html[:5000].lower():
+            print("[facebook-public-gallery] Facebook returned a login wall")
+            return []
+        photos = _facebook_photo_items_from_html(page_html, url)
+        if not photos:
+            print("[facebook-public-gallery] no public CDN image URLs found")
+        return photos
+    except Exception as exc:
+        print(f"[facebook-public-gallery] {str(exc)[:240]}")
+        return []
+    finally:
+        try:
+            if session is not None:
+                session.close()
+        except Exception:
+            pass
+
+def _safe_threads_media_url(value: str) -> bool:
+    try:
+        parsed = urlparse(value)
+        host = (parsed.hostname or "").lower().rstrip(".")
+        return bool(
+            parsed.scheme == "https" and host and not parsed.username and not parsed.password
+            and any(host.endswith(suffix) for suffix in THREADS_MEDIA_SUFFIXES)
+            and (parsed.port is None or parsed.port == 443)
+        )
+    except Exception:
+        return False
+
+
+def _threads_meta_attributes(tag: str) -> dict[str, str]:
+    """Parse quoted or unquoted HTML attributes without depending on their order."""
+    attrs: dict[str, str] = {}
+    pattern = r'''([\w:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))'''
+    for match in re.finditer(pattern, tag, re.I):
+        key = match.group(1).lower()
+        value = next((part for part in match.groups()[1:] if part is not None), "")
+        attrs[key] = html_lib.unescape(value).strip()
+    return attrs
+
+
+def _threads_shortcode_from_url(value: str) -> str | None:
+    try:
+        parsed = urlparse(value)
+        host = (parsed.hostname or "").lower().rstrip(".")
+        if parsed.scheme and (parsed.scheme != "https" or not (host in THREADS_PAGE_HOSTS or any(host.endswith("." + base) for base in THREADS_PAGE_HOSTS))):
+            return None
+        match = re.search(r"(?:/@[^/]+/post/|/t/)([A-Za-z0-9_-]+)", parsed.path)
+        return match.group(1) if match else None
+    except Exception:
+        return None
+
+
+def _threads_page_shortcode(url: str, page_html: str, final_url: str | None = None) -> str | None:
+    """Resolve a share URL to its canonical post shortcode.
+
+    For /share/ links the short token is not the post shortcode. The canonical
+    metadata and the actual final URL after redirects are the only safe keys
+    for matching the target among the many posts embedded on a Threads page.
+    """
+    direct = _threads_shortcode_from_url(url)
+    if direct:
+        return direct
+
+    metadata_urls: list[str] = []
+    for tag in re.findall(r"<(?:meta|link)\b[^>]*>", page_html, re.I):
+        attrs = _threads_meta_attributes(tag)
+        if tag.lower().startswith("<meta"):
+            key = (attrs.get("property") or attrs.get("name") or "").lower()
+            if key in {"og:url", "twitter:url", "url"} and attrs.get("content"):
+                metadata_urls.append(attrs["content"])
+        else:
+            rel = {part.lower() for part in (attrs.get("rel") or "").split()}
+            if "canonical" in rel and attrs.get("href"):
+                metadata_urls.append(attrs["href"])
+
+    # Page metadata is usually authoritative; the transport URL is the
+    # fallback when a share page omits or misorders canonical metadata.
+    for candidate in metadata_urls + ([final_url] if final_url else []):
+        code = _threads_shortcode_from_url(candidate)
+        if code:
+            return code
+    return None
+
+
+def _threads_post_code(post: dict) -> str | None:
+    for key in ("code", "shortcode", "short_code"):
+        value = post.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
+
+
+def _threads_collect_post_dicts(page_html: str) -> list[dict]:
+    """Read media-bearing public post JSON nodes from application/json/data-sjs."""
+    scripts = re.finditer(
+        r"<script\b(?=[^>]*(?:\btype=['\"]application/json['\"]|\bdata-sjs(?:\s|=|>)))[^>]*>(.*?)</script>",
+        page_html, re.I | re.S,
+    )
+    posts: list[dict] = []
+    media_keys = {
+        "video_versions", "video_dash_manifest", "image_versions2", "carousel_media",
+        "edge_sidecar_to_children", "display_url", "display_resources", "thumbnail_src",
+    }
+    node_count = 0
+    for script in scripts:
+        try:
+            root = json.loads(html_lib.unescape(script.group(1)))
+        except Exception:
+            continue
+        stack = [root]
+        while stack and node_count < 200_000:
+            item = stack.pop()
+            node_count += 1
+            if isinstance(item, dict):
+                if _threads_post_code(item) and media_keys.intersection(item):
+                    posts.append(item)
+                stack.extend(item.values())
+            elif isinstance(item, list):
+                stack.extend(item)
+    return posts
+
+
+def _threads_media_entries(post: dict) -> list[dict]:
+    """Return ordered slide records across native Threads and GraphQL shapes."""
+    entries = post.get("carousel_media")
+    if isinstance(entries, list) and entries:
+        return [item for item in entries if isinstance(item, dict)]
+
+    sidecar = post.get("edge_sidecar_to_children")
+    if isinstance(sidecar, dict):
+        edges = sidecar.get("edges")
+        if isinstance(edges, list):
+            output = []
+            for edge in edges:
+                if not isinstance(edge, dict):
+                    continue
+                node = edge.get("node")
+                if isinstance(node, dict):
+                    output.append(node)
+            if output:
+                return output
+        children = sidecar.get("children")
+        if isinstance(children, list):
+            return [item.get("node", item) for item in children if isinstance(item, dict) and isinstance(item.get("node", item), dict)]
+
+    for key in ("children", "items", "media_items"):
+        values = post.get(key)
+        if isinstance(values, list) and values and all(isinstance(item, dict) for item in values):
+            return values
+
+    media = post.get("media")
+    if isinstance(media, dict):
+        nested = _threads_media_entries(media) if media is not post else []
+        if nested:
+            return nested
+        if any(key in media for key in ("video_versions", "video_url", "image_versions2", "display_url")):
+            return [media]
+    return [post]
+
+
+def _threads_best_image(media: dict) -> str | None:
+    versions = media.get("image_versions2")
+    candidates = versions.get("candidates") if isinstance(versions, dict) else None
+    valid: list[tuple[int, str]] = []
+    if isinstance(candidates, list):
+        for candidate in candidates:
+            if not isinstance(candidate, dict):
+                continue
+            candidate_url = candidate.get("url")
+            if not isinstance(candidate_url, str) or not _safe_threads_media_url(candidate_url):
+                continue
+            width = candidate.get("width") if isinstance(candidate.get("width"), (int, float)) else 0
+            height = candidate.get("height") if isinstance(candidate.get("height"), (int, float)) else 0
+            valid.append((int(width * height), candidate_url))
+
+    for key in ("display_resources", "display_images"):
+        resources = media.get(key)
+        if isinstance(resources, list):
+            for resource in resources:
+                if not isinstance(resource, dict):
+                    continue
+                candidate_url = resource.get("src") or resource.get("url")
+                if not isinstance(candidate_url, str) or not _safe_threads_media_url(candidate_url):
+                    continue
+                width = resource.get("config_width") or resource.get("width") or 0
+                height = resource.get("config_height") or resource.get("height") or 0
+                valid.append((int(width or 0) * int(height or 0), candidate_url))
+
+    for key in ("display_url", "display_src", "thumbnail_src", "image_url"):
+        candidate_url = media.get(key)
+        if isinstance(candidate_url, str) and _safe_threads_media_url(candidate_url):
+            valid.append((0, candidate_url))
+    return max(valid, default=(0, None), key=lambda pair: pair[0])[1]
+
+
+def _threads_is_profile_image_url(value: str | None) -> bool:
+    """Reject recognizable Threads/Instagram profile-avatar image paths."""
+    if not isinstance(value, str):
+        return False
+    try:
+        parsed = urlparse(value)
+        path = unquote(parsed.path).lower()
+        query = parsed.query.lower()
+        return bool(
+            re.search(r"/t51\.2885-19(?:/|$)", path)
+            or any(token in path for token in ("profile_pic", "profile-picture", "profile_photo", "/avatar/", "avatar_"))
+            or ("s150x150" in query and "t51.2885-19" in path)
+        )
+    except Exception:
+        return False
+
+
+def _threads_open_graph_items(page_html: str) -> list[dict]:
+    """Very conservative fallback for clearly direct, non-avatar OG media."""
+    meta: dict[str, str] = {}
+    for tag in re.findall(r"<meta\b[^>]*>", page_html, re.I):
+        attrs = _threads_meta_attributes(tag)
+        key = (attrs.get("property") or attrs.get("name") or "").lower()
+        value = attrs.get("content")
+        if key and value and key not in meta:
+            meta[key] = value
+    video_url = meta.get("og:video") or meta.get("og:video:url") or meta.get("twitter:player:stream")
+    image_url = meta.get("og:image") or meta.get("twitter:image")
+    result: list[dict] = []
+    if video_url and _safe_threads_media_url(video_url) and _is_direct_video_url(video_url):
+        ext = _video_extension_from_url(video_url) or ".mp4"
+        result.append({"id": 1, "sourceIndex": 1, "type": "video", "kind": "video", "url": video_url,
+                       "directUrl": video_url, "thumbnail": image_url if image_url and _safe_threads_media_url(image_url) and not _threads_is_profile_image_url(image_url) else None,
+                       "extension": ext.lstrip("."), "filename": f"video-001{ext}", "label": "Video 1"})
+    elif image_url and _safe_threads_media_url(image_url) and not _threads_is_profile_image_url(image_url):
+        ext = _image_extension_from_url(image_url) or ".jpg"
+        result.append({"id": 1, "sourceIndex": 1, "type": "photo", "kind": "image", "url": image_url,
+                       "directUrl": image_url, "thumbnail": image_url, "extension": ext.lstrip("."),
+                       "filename": f"foto-001{ext}", "label": "Foto 1"})
+    return result
+
+
+def _threads_video_url(media: dict) -> str | None:
+    versions = media.get("video_versions")
+    candidates = [item for item in versions if isinstance(item, dict)] if isinstance(versions, list) else []
+    valid = [item for item in candidates if isinstance(item.get("url"), str)
+             and _safe_threads_media_url(item["url"]) and _is_direct_video_url(item["url"])]
+    best = max(valid, key=lambda item: (
+        int(item.get("width") or 0) * int(item.get("height") or 0), int(item.get("type") or 0)
+    )) if valid else None
+    value = best.get("url") if best else media.get("video_url")
+    if isinstance(value, str) and _safe_threads_media_url(value) and _is_direct_video_url(value):
+        return value
+    return None
+
+
+def _threads_media_items(url: str, page_html: str, final_url: str | None = None) -> list[dict]:
+    """Return only the exact target Threads post's ordered photo/video slides."""
+    posts = _threads_collect_post_dicts(page_html)
+    target = _threads_page_shortcode(url, page_html, final_url=final_url)
+    selected_candidates = [post for post in posts if _threads_post_code(post) == target] if target else []
+
+    if selected_candidates:
+        # Threads may repeat the same post JSON node in multiple payloads. Use
+        # the copy with the most usable media entries rather than the first one.
+        selected = max(selected_candidates, key=lambda post: len(_threads_media_entries(post)))
+    elif not target and len(posts) == 1:
+        selected = posts[0]
+    else:
+        # Never let og:image (often the account avatar) stand in for a post
+        # when structured post data exists but the target could not be matched.
+        if posts:
+            return []
+        return _normalise_media_items(_threads_open_graph_items(page_html))
+
+    items: list[dict] = []
+    seen: set[str] = set()
+    media_entries = _threads_media_entries(selected)
+    # Some mixed Threads payloads put the leading video rendition on the post
+    # object itself while carousel_media contains only the image slides. Include
+    # that post-level video once, before the child slides, if no child exposes a
+    # usable direct video URL. URL-path dedupe below prevents duplicate slides.
+    root_video_url = _threads_video_url(selected)
+    child_video_urls = {
+        _threads_video_url(entry.get("node") if isinstance(entry.get("node"), dict) else entry)
+        for entry in media_entries if isinstance(entry, dict)
+    }
+    if root_video_url and root_video_url not in child_video_urls:
+        media_entries = [selected] + media_entries
+    for source_index, raw_media in enumerate(media_entries, 1):
+        if not isinstance(raw_media, dict):
+            continue
+        media = raw_media.get("node") if isinstance(raw_media.get("node"), dict) else raw_media
+        is_video = (
+            str(media.get("media_type") or "") == "2"
+            or media.get("is_video") is True
+            or bool(media.get("video_versions"))
+            or bool(media.get("video_url"))
+        )
+        if is_video:
+            media_url = _threads_video_url(media)
+            if not media_url:
+                continue  # A poster/thumbnail is not a downloadable video.
+            item_type = "video"
+            extension = _video_extension_from_url(media_url) or ".mp4"
+            thumbnail = _threads_best_image(media)
+        else:
+            media_url = _threads_best_image(media)
+            item_type = "photo"
+            extension = _image_extension_from_url(media_url) if media_url else None
+            thumbnail = media_url
+        if not media_url or not _safe_threads_media_url(media_url):
+            continue
+        if item_type == "photo" and _threads_is_profile_image_url(media_url):
+            continue
+        canonical = _media_url_key(media_url)
+        if canonical in seen:
+            continue
+        seen.add(canonical)
+        count = sum(1 for item in items if item["type"] == item_type) + 1
+        prefix = "video" if item_type == "video" else "foto"
+        extension = extension or (".mp4" if item_type == "video" else ".jpg")
+        items.append({
+            "id": len(items) + 1, "sourceIndex": source_index, "type": item_type,
+            "kind": "video" if item_type == "video" else "image",
+            "url": media_url, "directUrl": media_url,
+            "thumbnail": thumbnail if isinstance(thumbnail, str) and _safe_threads_media_url(thumbnail) else None,
+            "extension": extension.lstrip("."), "filename": f"{prefix}-{count:03d}{extension}",
+            "label": f"{prefix.title()} {count}",
+            "duration": media.get("video_duration") or media.get("duration") if item_type == "video" else None,
+        })
+        if len(items) >= MAX_GALLERY_ITEMS:
+            break
+    # An exact post was found. Do not substitute page-level OG metadata when
+    # one or more individual slide URLs are missing.
+    return _normalise_media_items(items)
+
+def _threads_photo_items(url: str, page_html: str) -> list[dict]:
+    """Backward-compatible photo-only view of the Threads media parser."""
+    photos = [dict(item) for item in _threads_media_items(url, page_html) if item.get("type") == "photo"]
+    for index, item in enumerate(photos, 1):
+        item["id"] = index
+        item["label"] = f"Foto {index}"
+        item["filename"] = f"foto-{index:03d}.{item.get('extension') or 'jpg'}"
+    return photos
+
+
+@contextmanager
+def _safe_threads_stream(client: httpx.Client, url: str, *, media: bool = False):
+    """Follow only same-platform or approved CDN redirects; avoid open-redirect SSRF."""
+    current = url
+    for _ in range(5):
+        parsed_current = urlparse(current)
+        current_host = (parsed_current.hostname or "").lower()
+        current_allowed = _safe_threads_media_url(current) if media else (
+            parsed_current.scheme == "https" and not parsed_current.username and not parsed_current.password
+            and (parsed_current.port is None or parsed_current.port == 443)
+            and (current_host in THREADS_PAGE_HOSTS or any(current_host.endswith("." + base) for base in THREADS_PAGE_HOSTS))
+        )
+        if not current_allowed:
+            raise RuntimeError("Alamat sumber berada di luar daftar host HTTPS yang diizinkan.")
+        with client.stream("GET", current) as response:
+            if response.status_code in (301, 302, 303, 307, 308):
+                location = response.headers.get("location")
+                if not location:
+                    raise RuntimeError("Platform mengirim pengalihan tanpa alamat tujuan.")
+                target = urljoin(current, location)
+                parsed = urlparse(target)
+                host = (parsed.hostname or "").lower()
+                allowed = _safe_threads_media_url(target) if media else (
+                    parsed.scheme == "https" and any(host == base or host.endswith("." + base) for base in THREADS_PAGE_HOSTS)
+                )
+                if not allowed:
+                    raise RuntimeError("Pengalihan ke host di luar daftar aman ditolak.")
+                current = target
+                continue
+            final_url = str(response.url)
+            allowed = _safe_threads_media_url(final_url) if media else (
+                (urlparse(final_url).hostname or "").lower() in THREADS_PAGE_HOSTS
+                or any((urlparse(final_url).hostname or "").lower().endswith("." + base) for base in THREADS_PAGE_HOSTS)
+            )
+            if not allowed:
+                raise RuntimeError("Host tujuan tidak termasuk sumber Threads yang diizinkan.")
+            yield response
+            return
+    raise RuntimeError("Terlalu banyak pengalihan dari sumber Threads.")
+
+
+def _fetch_threads_page_with_url(url: str) -> tuple[str, str]:
+    headers = {
+        "User-Agent": THREADS_CRAWLER_UA,
+        "Accept": "text/html,application/xhtml+xml",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    timeout = httpx.Timeout(12.0, connect=8.0)
+    with httpx.Client(timeout=timeout, follow_redirects=False, headers=headers) as client:
+        with _safe_threads_stream(client, url) as response:
+            if response.status_code in (401, 403):
+                raise RuntimeError("Postingan Threads membatasi akses publik atau meminta login.")
+            if response.status_code == 404:
+                raise RuntimeError("Postingan Threads tidak ditemukan atau sudah dihapus.")
+            if response.status_code == 429:
+                raise RuntimeError("Threads membatasi permintaan sementara. Coba lagi nanti.")
+            if not response.is_success:
+                raise RuntimeError(f"Halaman Threads gagal diakses (HTTP {response.status_code}).")
+            final_url = str(response.url)
+            chunks: list[bytes] = []
+            total = 0
+            for chunk in response.iter_bytes():
+                total += len(chunk)
+                if total > THREADS_MAX_PAGE_BYTES:
+                    raise RuntimeError("Halaman Threads terlalu besar untuk diproses.")
+                chunks.append(chunk)
+    return b"".join(chunks).decode("utf-8", errors="replace"), final_url
+
+
+def _fetch_threads_page(url: str) -> str:
+    """Compatibility wrapper returning only the HTML body."""
+    return _fetch_threads_page_with_url(url)[0]
+
+def _threads_list_media(url: str) -> list[dict]:
+    try:
+        page_html, final_url = _fetch_threads_page_with_url(url)
+        items = _threads_media_items(url, page_html, final_url=final_url)
+        if not items:
+            print("[threads-gallery] no public photo/video data matched the requested post")
+        return items
+    except Exception as exc:
+        print(f"[threads-gallery] {str(exc)[:300]}")
+        return []
+
+
+def _threads_list_images(url: str) -> list[dict]:
+    """Backward-compatible photo-only listing."""
+    return [item for item in _threads_list_media(url) if item.get("type") == "photo"]
+
+
+def _extension_from_mime(content_type: str) -> str | None:
+    return {
+        "image/jpeg": "jpg", "image/jpg": "jpg", "image/png": "png",
+        "image/webp": "webp", "image/gif": "gif", "image/avif": "avif",
+        "image/heic": "heic", "image/heif": "heic",
+    }.get(content_type.lower())
+
+
+def _audio_extension_from_mime(content_type: str) -> str | None:
+    return {
+        "audio/mpeg": "mp3", "audio/mp3": "mp3", "audio/mp4": "m4a", "audio/aac": "aac",
+        "audio/wav": "wav", "audio/x-wav": "wav", "audio/flac": "flac", "audio/ogg": "ogg",
+        "audio/opus": "opus", "audio/webm": "weba", "audio/x-ms-wma": "wma",
+    }.get(content_type.lower())
+
+
+def _looks_like_image(data: bytes, content_type: str) -> bool:
+    if data.startswith(b"\xff\xd8\xff") or data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return True
+    if data.startswith((b"GIF87a", b"GIF89a")) or (len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP"):
+        return True
+    if len(data) >= 12 and data[4:8] == b"ftyp" and (b"avif" in data[8:16] or b"heic" in data[8:16] or b"heix" in data[8:16] or b"mif1" in data[8:16]):
+        return True
+    return False
+
+
+
+@contextmanager
+def _safe_social_stream(client: httpx.Client, url: str):
+    """Download a media URL while allowing redirects only to known Meta CDNs."""
+    current = url
+    for _ in range(5):
+        if not _safe_social_media_url(current):
+            raise RuntimeError("Alamat CDN media tidak lolos pemeriksaan keamanan.")
+        with client.stream("GET", current) as response:
+            if response.status_code in (301, 302, 303, 307, 308):
+                location = response.headers.get("location")
+                if not location:
+                    raise RuntimeError("CDN mengirim pengalihan tanpa alamat tujuan.")
+                target = urljoin(current, location)
+                if not _safe_social_media_url(target):
+                    raise RuntimeError("Pengalihan CDN ke host di luar daftar aman ditolak.")
+                current = target
+                continue
+            if not _safe_social_media_url(str(response.url)):
+                raise RuntimeError("Host CDN tujuan tidak termasuk daftar aman.")
+            yield response
+            return
+    raise RuntimeError("Terlalu banyak pengalihan dari CDN media.")
+
+
+def _looks_like_video(data: bytes, content_type: str) -> bool:
+    if content_type.startswith("video/"):
+        return True
+    # MP4/MOV family files carry an ISO-BMFF ftyp box near the start.
+    return len(data) >= 12 and data[4:8] == b"ftyp"
+
+
+def _video_extension_from_mime(content_type: str) -> str | None:
+    return {
+        "video/mp4": "mp4", "video/x-m4v": "m4v", "video/quicktime": "mov",
+        "video/webm": "webm", "video/3gpp": "3gp", "video/x-msvideo": "avi",
+    }.get(content_type.lower())
+
+
+def _gallery_settings(payload: dict | None = None) -> dict:
+    payload = payload or {}
+    allowed = {
+        "photoFormat": {"original", "jpg", "png", "webp"},
+        "photoResolution": {"max", "1600", "1080", "720"},
+        "videoFormat": {"original", "mp4"},
+        "videoQuality": {"max", "1080", "720", "480"},
+        "audioFormat": {"original", "mp3", "m4a", "wav", "flac"},
+        "audioQuality": {"best", "320", "256", "192", "128"},
+    }
+    defaults = {"photoFormat": "original", "photoResolution": "max", "videoFormat": "original",
+                "videoQuality": "max", "audioFormat": "original", "audioQuality": "best"}
+    result = {}
+    for key, choices in allowed.items():
+        value = str(payload.get(key) or defaults[key]).lower().strip()
+        result[key] = value if value in choices else defaults[key]
+    return result
+
+
+def _gallery_item_type(path: Path) -> str:
+    suffix = path.suffix.lower()
+    if suffix in VIDEO_EXTENSIONS:
+        return "video"
+    if suffix in AUDIO_EXTENSIONS:
+        return "audio"
+    return "photo"
+
+
+def _transcode_media_file(path: Path, media_type: str, settings: dict, max_bytes: int | None = None) -> Path:
+    """Apply requested output format/quality. Defaults preserve source bytes."""
+    ffmpeg = shutil.which("ffmpeg")
+    suffix = path.suffix.lower()
+    args = [ffmpeg or "ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-threads", "1", "-i", str(path)]
+    output = path
+    if media_type == "photo":
+        requested_format = settings["photoFormat"]
+        dimension = settings["photoResolution"]
+        needs_scale = dimension != "max"
+        if suffix == ".gif" and (requested_format != "original" or needs_scale):
+            raise RuntimeError("GIF animasi dipertahankan dalam resolusi dan format asli agar animasinya tidak hilang.")
+        target_ext = suffix if requested_format == "original" else f".{requested_format}"
+        if target_ext == suffix and not needs_scale:
+            return path
+        output = path.with_name(path.stem + "-petik" + target_ext)
+        if needs_scale:
+            args += ["-vf", f"scale=w='min(iw,{dimension})':h='min(ih,{dimension})':force_original_aspect_ratio=decrease"]
+        if target_ext == ".jpg":
+            args += ["-frames:v", "1", "-q:v", "2"]
+        elif target_ext == ".webp":
+            args += ["-frames:v", "1", "-c:v", "libwebp", "-quality", "90"]
+        elif target_ext == ".png":
+            args += ["-frames:v", "1", "-c:v", "png"]
+        args += [str(output)]
+    elif media_type == "video":
+        requested_format = settings["videoFormat"]
+        quality = settings["videoQuality"]
+        if requested_format == "original" and quality == "max":
+            return path
+        height = None if quality == "max" else int(quality)
+        output_ext = ".mp4" if requested_format == "mp4" or height else suffix
+        output = path.with_name(path.stem + "-petik" + output_ext)
+        if height:
+            args += ["-vf", f"scale=w='min(iw,iw*{height}/ih)':h='min(ih,{height})':force_original_aspect_ratio=decrease"]
+        if output_ext == ".mp4":
+            args += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart"]
+        else:
+            args += ["-c", "copy"]
+        args += [str(output)]
+    else:
+        requested_format = settings["audioFormat"]
+        quality = settings["audioQuality"]
+        if requested_format == "original" and quality == "best":
+            return path
+        target_ext = suffix if requested_format == "original" else f".{requested_format}"
+        output = path.with_name(path.stem + "-petik" + target_ext)
+        if target_ext == ".mp3":
+            args += ["-c:a", "libmp3lame"]
+            args += (["-q:a", "0"] if quality == "best" else ["-b:a", f"{quality}k"])
+        elif target_ext == ".m4a":
+            args += ["-c:a", "aac", "-b:a", f"{quality if quality != 'best' else '256'}k"]
+        elif target_ext == ".wav":
+            args += ["-c:a", "pcm_s16le"]
+        elif target_ext == ".flac":
+            args += ["-c:a", "flac"]
+        elif target_ext in {".ogg", ".opus", ".weba", ".webm"}:
+            args += ["-c:a", "libopus"]
+            if quality != "best": args += ["-b:a", f"{quality}k"]
+        elif target_ext == ".aac":
+            args += ["-c:a", "aac"]
+            if quality != "best": args += ["-b:a", f"{quality}k"]
+        elif target_ext == ".wma":
+            args += ["-c:a", "wmav2"]
+            if quality != "best": args += ["-b:a", f"{quality}k"]
+        args += [str(output)]
+    if not ffmpeg:
+        raise RuntimeError("FFmpeg belum tersedia di server untuk mengubah format atau kualitas media.")
+    try:
+        result = subprocess.run(args, capture_output=True, text=True, timeout=TRANSCODE_TIMEOUT_SECONDS, check=False)
+        if result.returncode != 0 or not output.exists() or output.stat().st_size <= 0:
+            detail = (result.stderr or "Konversi media gagal.").strip().splitlines()[-1][:220]
+            raise RuntimeError(detail)
+        limit = max_bytes or (MAX_GALLERY_VIDEO_BYTES if media_type == "video" else MAX_GALLERY_FILE_BYTES)
+        if output.stat().st_size > limit:
+            output.unlink(missing_ok=True)
+            raise RuntimeError("Hasil konversi melebihi batas ukuran berkas Petik.")
+        path.unlink(missing_ok=True)
+        return output
+    except subprocess.TimeoutExpired as exc:
+        output.unlink(missing_ok=True)
+        raise RuntimeError("Konversi media melewati batas waktu server.") from exc
+
+
+def _extract_audio_from_video_file(path: Path) -> Path:
+    """Extract the first real audio stream, copying its codec when a safe container is known."""
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("FFmpeg belum tersedia untuk mengekstrak audio dari video.")
+
+    codec = ""
+    ffprobe = shutil.which("ffprobe")
+    if ffprobe:
+        try:
+            probe = subprocess.run(
+                [ffprobe, "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=codec_name",
+                 "-of", "default=noprint_wrappers=1:nokey=1", str(path)],
+                capture_output=True, text=True, timeout=20, check=False,
+            )
+            if probe.returncode == 0:
+                codec = (probe.stdout or "").strip().splitlines()[0].lower() if (probe.stdout or "").strip() else ""
+        except subprocess.TimeoutExpired:
+            codec = ""
+    if not codec:
+        raise RuntimeError("Video ini tidak memiliki trek audio yang dapat diekstrak.")
+
+    # For known formats, preserve the original audio bitstream instead of upsampling or
+    # re-encoding it. Less common codecs use a compatible AAC/M4A fallback.
+    source_containers = {
+        "aac": ".m4a", "alac": ".m4a", "mp3": ".mp3", "opus": ".opus",
+        "vorbis": ".ogg", "flac": ".flac", "pcm_s16le": ".wav",
+        "pcm_s24le": ".wav", "pcm_s32le": ".wav",
+    }
+    copy_codec = codec in source_containers
+    extension = source_containers.get(codec, ".m4a")
+    output = path.with_name(path.stem + "-audio" + extension)
+    args = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-threads", "1",
+            "-i", str(path), "-map", "0:a:0", "-vn"]
+    if copy_codec:
+        args += ["-c:a", "copy"]
+    else:
+        args += ["-c:a", "aac", "-b:a", "192k"]
+    if extension == ".m4a":
+        args += ["-movflags", "+faststart"]
+    args += [str(output)]
+    try:
+        result = subprocess.run(args, capture_output=True, text=True, timeout=TRANSCODE_TIMEOUT_SECONDS, check=False)
+        if result.returncode != 0 or not output.exists() or output.stat().st_size <= 0:
+            detail = (result.stderr or "").strip().splitlines()
+            reason = detail[-1][:180] if detail else "Video tidak memiliki trek audio yang dapat diekstrak."
+            if any(term in reason.lower() for term in ("matches no streams", "stream map", "does not contain any stream", "no such file")):
+                reason = "Video ini tidak memiliki trek audio yang dapat diekstrak."
+            raise RuntimeError(reason)
+        if output.stat().st_size > MAX_GALLERY_FILE_BYTES:
+            output.unlink(missing_ok=True)
+            raise RuntimeError("Hasil audio melebihi batas ukuran berkas Petik.")
+        path.unlink(missing_ok=True)
+        return output
+    except subprocess.TimeoutExpired as exc:
+        output.unlink(missing_ok=True)
+        raise RuntimeError("Ekstraksi audio melewati batas waktu server.") from exc
+
+
+def _apply_gallery_mode(files: list[Path], mode: str = "all") -> tuple[list[Path], list[dict]]:
+    """Select Carousel output type: video keeps photo/video; audio extracts video tracks and keeps standalone audio."""
+    mode = mode if mode in {"video", "audio"} else "all"
+    output: list[Path] = []
+    failures: list[dict] = []
+    for path in files:
+        media_type = _gallery_item_type(path)
+        if mode == "video" and media_type == "audio":
+            path.unlink(missing_ok=True)
+            continue
+        if mode == "audio" and media_type == "photo":
+            path.unlink(missing_ok=True)
+            continue
+        if mode == "audio" and media_type == "video":
+            try:
+                output.append(_extract_audio_from_video_file(path))
+            except Exception as exc:
+                path.unlink(missing_ok=True)
+                failures.append({
+                    "type": "video", "filename": path.name[:140],
+                    "message": str(exc)[:180] or "Video tidak memiliki audio yang bisa diekstrak.",
+                })
+            continue
+        output.append(path)
+    return output, failures
+
+
+def _apply_gallery_settings(files: list[Path], payload: dict | None = None) -> tuple[list[Path], list[dict]]:
+    """Apply requested settings per file; keep successful items if one conversion fails."""
+    settings = _gallery_settings(payload)
+    result: list[Path] = []
+    failures: list[dict] = []
+    for path in files:
+        media_type = _gallery_item_type(path)
+        try:
+            result.append(_transcode_media_file(path, media_type, settings))
+        except Exception as exc:
+            failures.append({
+                "type": media_type,
+                "filename": path.name[:140],
+                "message": str(exc)[:180] or "Pengaturan media gagal diterapkan.",
+            })
+            path.unlink(missing_ok=True)
+    return result, failures
+
+
+def _download_meta_media_items(url: str, platform: str, items: list[dict], indices: list[int], settings: dict | None = None) -> tuple[Path, list[Path], list[dict]]:
+    """Stream selected photo/video/audio items to disk independently; keep partial successes."""
+    if not indices or len(indices) > MAX_GALLERY_ITEMS:
+        raise ValueError(f"Pilih 1 sampai {MAX_GALLERY_ITEMS} media.")
+    chosen_indices = set(indices)
+    chosen = [item for item in items if item.get("id") in chosen_indices]
+    if len(chosen) != len(indices):
+        raise RuntimeError("Media tidak lagi tersedia atau urutan galeri berubah. Ambil ulang tautannya.")
+
+    job_dir = Path(tempfile.mkdtemp(prefix=f"{platform}-media-", dir=TEMP_ROOT))
+    downloaded: list[Path] = []
+    failures: list[dict] = []
+    total_bytes = 0
+    referer = ("https://www.threads.net/" if platform == "threads" else
+               "https://www.instagram.com/" if platform == "instagram" else
+               "https://www.facebook.com/" if platform == "facebook" else
+               "https://www.pinterest.com/" if platform == "pinterest" else "https://www.reddit.com/")
+    headers = {
+        "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Version/17.0 Mobile/15E148 Safari/604.1",
+        "Referer": referer, "Accept": "*/*",
+    }
+    stream_context = _safe_threads_stream if platform == "threads" else _safe_social_stream
+    try:
+        with httpx.Client(timeout=httpx.Timeout(45.0, connect=12.0), follow_redirects=False, headers=headers) as client:
+            for position, item in enumerate(chosen, 1):
+                media_type = item.get("type") or ("video" if item.get("kind") == "video" else "photo")
+                media_url = str(item.get("url") or "")
+                prefix = {"video": "video", "audio": "audio", "photo": "foto"}.get(media_type, "foto")
+                extension = str(item.get("extension") or {"video": "mp4", "audio": "m4a", "photo": "jpg"}.get(media_type, "jpg")).lower().lstrip(".")
+                path = job_dir / f"{prefix}-{position:03d}.{extension}"
+                source: Path | None = None
+                try:
+                    if item.get("downloadMethod") == "yt-dlp":
+                        download_url = item.get("downloadUrl")
+                        normalised_download_url, item_platform = _normalise_and_validate(str(download_url or ""))
+                        if item_platform != platform:
+                            raise RuntimeError("Item playlist tidak cocok dengan platform asal.")
+                        if media_type == "video":
+                            source, filename, _ = _download_media(normalised_download_url, "video", "max", output_format="original")
+                        elif media_type == "audio":
+                            source, filename, _ = _download_media(normalised_download_url, "audio", "best", output_format="original", audio_quality="best")
+                        else:
+                            raise RuntimeError("Jenis media yt-dlp tidak didukung.")
+                        source_ext = Path(filename or source.name).suffix.lower() or path.suffix
+                        target = job_dir / f"{prefix}-{position:03d}{source_ext}"
+                        size = source.stat().st_size
+                        limit = MAX_GALLERY_VIDEO_BYTES if media_type == "video" else MAX_GALLERY_FILE_BYTES
+                        if size <= 0 or size > limit or total_bytes + size > MAX_GALLERY_TOTAL_BYTES:
+                            raise RuntimeError("Ukuran media berada di luar batas unduhan Petik.")
+                        shutil.copy2(source, target)
+                        downloaded.append(target)
+                        total_bytes += size
+                        source.unlink(missing_ok=True)
+                        if source.parent != job_dir:
+                            shutil.rmtree(source.parent, ignore_errors=True)
+                        continue
+                    validator = (_safe_threads_media_url if platform == "threads" else
+                                 _safe_pinterest_media_url if platform == "pinterest" else
+                                 _safe_reddit_media_url if platform == "reddit" else _safe_social_media_url)
+                    is_safe = validator(media_url)
+                    if not is_safe:
+                        raise RuntimeError("Alamat CDN media tidak lolos pemeriksaan keamanan.")
+                    first_bytes = bytearray()
+                    item_bytes = 0
+                    if platform == "threads":
+                        stream = _safe_threads_stream(client, media_url, media=True)
+                    elif platform in {"pinterest", "reddit"}:
+                        stream = _safe_hosted_media_stream(client, media_url, validator)
+                    else:
+                        stream = stream_context(client, media_url)
+                    with stream as response:
+                        if not response.is_success:
+                            raise RuntimeError(f"CDN media gagal diakses (HTTP {response.status_code}).")
+                        content_type = (response.headers.get("content-type") or "").split(";", 1)[0].lower()
+                        max_bytes = MAX_GALLERY_VIDEO_BYTES if media_type == "video" else MAX_GALLERY_FILE_BYTES
+                        with path.open("wb") as destination:
+                            for chunk in response.iter_bytes():
+                                item_bytes += len(chunk)
+                                if item_bytes > max_bytes:
+                                    label = {"video": "Video", "audio": "Audio", "photo": "Foto"}.get(media_type, "Media")
+                                    raise RuntimeError(f"{label} melebihi batas ukuran per berkas.")
+                                if len(first_bytes) < 32:
+                                    first_bytes.extend(chunk[:32 - len(first_bytes)])
+                                destination.write(chunk)
+                    if media_type == "video":
+                        if not content_type.startswith("video/") and not _looks_like_video(bytes(first_bytes), content_type):
+                            raise RuntimeError("Isi berkas CDN bukan video yang valid.")
+                        resolved_extension = _video_extension_from_mime(content_type) or extension
+                    elif media_type == "audio":
+                        if not content_type.startswith("audio/"):
+                            raise RuntimeError("Isi berkas CDN bukan audio yang valid.")
+                        resolved_extension = _audio_extension_from_mime(content_type) or extension
+                    else:
+                        if not content_type.startswith("image/") or not _looks_like_image(bytes(first_bytes), content_type):
+                            raise RuntimeError("Isi berkas CDN bukan gambar yang valid.")
+                        resolved_extension = _extension_from_mime(content_type) or extension
+                    if item_bytes <= 0:
+                        raise RuntimeError("CDN mengirim berkas kosong.")
+                    if total_bytes + item_bytes > MAX_GALLERY_TOTAL_BYTES:
+                        raise RuntimeError("Total media melebihi batas ukuran unduhan galeri.")
+                    total_bytes += item_bytes
+                    if resolved_extension != extension:
+                        corrected = job_dir / f"{prefix}-{position:03d}.{resolved_extension}"
+                        path.replace(corrected)
+                        path = corrected
+                    downloaded.append(path)
+                except Exception as exc:
+                    path.unlink(missing_ok=True)
+                    if source is not None:
+                        source.unlink(missing_ok=True)
+                        if source.parent != job_dir:
+                            shutil.rmtree(source.parent, ignore_errors=True)
+                    failures.append({
+                        "id": item.get("id"), "type": media_type,
+                        "message": str(exc)[:180] or "Media gagal diunduh.",
+                    })
+        if not downloaded:
+            detail = failures[0].get("message") if failures else "Tidak ada berkas yang berhasil diunduh."
+            raise RuntimeError(f"Tidak ada media yang berhasil diunduh. {detail}")
+        return job_dir, downloaded, failures
+    except Exception:
+        shutil.rmtree(job_dir, ignore_errors=True)
+        raise
+
+def _download_social_gallery_items(url: str, platform: str, items: list[dict], indices: list[int], settings: dict | None = None) -> tuple[Path, list[Path], list[dict]]:
+    """Compatibility wrapper; supports photos, videos and audio media."""
+    return _download_meta_media_items(url, platform, items, indices, settings=settings)
+
+def _download_threads_gallery_files(url: str, indices: list[int]) -> tuple[Path, list[Path], list[dict]]:
+    items = _threads_list_media(url)
+    return _download_meta_media_items(url, "threads", items, indices)
+
+
+def _ytdlp_gallery_media_items(info: dict | None, platform: str, source_index_offset: int = 0) -> list[dict]:
+    """Expose ordered yt-dlp playlist entries as downloadable media items.
+
+    The page URL is retained separately from the progressive preview URL. Downloads
+    are re-extracted through yt-dlp so video-only and audio-only DASH streams are
+    merged correctly instead of saving a silent video track.
+    """
+    if not isinstance(info, dict):
+        return []
+    entries = info.get("_petik_entries")
+    if not isinstance(entries, list) or len(entries) < 2:
+        return []
+    items: list[dict] = []
+    for entry_number, entry in enumerate(entries, 1):
+        source_index = source_index_offset + entry_number
+        if not isinstance(entry, dict):
+            continue
+        download_url = entry.get("webpage_url") or entry.get("original_url")
+        if not isinstance(download_url, str):
+            # A CDN URL alone cannot guarantee that separate video/audio tracks
+            # will be merged, so it is intentionally not advertised as a gallery item.
+            continue
+        try:
+            normalised_download_url, entry_platform = _normalise_and_validate(download_url)
+        except Exception:
+            continue
+        if entry_platform != platform:
+            continue
+
+        raw_url = entry.get("url") if isinstance(entry.get("url"), str) else ""
+        ext = str(entry.get("ext") or Path(urlparse(raw_url).path).suffix.lstrip(".") or "").lower().lstrip(".")
+        audio_exts = {item.lstrip(".") for item in AUDIO_EXTENSIONS}
+        video_exts = {item.lstrip(".") for item in DIRECT_VIDEO_EXTENSIONS}
+        vcodec, acodec = entry.get("vcodec"), entry.get("acodec")
+        audio_only = _is_none_codec(vcodec) and _codec_present(acodec)
+        if ext in audio_exts and ext not in video_exts:
+            audio_only = True
+        media_type = "audio" if audio_only else "video"
+
+        direct = None
+        if media_type == "video":
+            direct = _preview_url(entry, platform)
+            if not direct:
+                direct = _safe_preview_url(raw_url) if _is_direct_video_url(raw_url) else None
+        else:
+            direct = _direct_media_urls(entry, platform).get("audio")
+            if not direct and _audio_extension_from_url(raw_url):
+                direct = _safe_preview_url(raw_url)
+        if not direct:
+            continue
+
+        extension = (
+            (_video_extension_from_url(direct) or f".{ext or 'mp4'}").lstrip(".")
+            if media_type == "video" else
+            (_audio_extension_from_url(direct) or f".{ext or 'm4a'}").lstrip(".")
+        )
+        thumbnail = entry.get("thumbnail")
+        if not isinstance(thumbnail, str) or not _safe_preview_url(thumbnail):
+            thumbnail = None
+        count = sum(1 for item in items if item["type"] == media_type) + 1
+        prefix = "video" if media_type == "video" else "audio"
+        items.append({
+            "id": len(items) + 1, "sourceIndex": source_index,
+            "type": media_type, "kind": media_type,
+            "url": direct, "directUrl": direct, "downloadUrl": normalised_download_url,
+            "downloadMethod": "yt-dlp", "thumbnail": thumbnail,
+            "extension": extension, "filename": f"{prefix}-{count:03d}.{extension}",
+            "label": f"{prefix.title()} {count}", "duration": entry.get("duration"),
+        })
+    return items
+
+
+def _ytdlp_gallery_video_items(info: dict | None, source_index_offset: int = 0, platform: str = "youtube") -> list[dict]:
+    """Backward-compatible alias for playlist video entries."""
+    return [item for item in _ytdlp_gallery_media_items(info, platform, source_index_offset) if item.get("type") == "video"]
+
+
+def _download_pinterest_media_items(url: str, items: list[dict], indices: list[int]) -> tuple[Path, list[Path], list[dict]]:
+    """Download Pinterest Pin photos from pinimg CDN and videos via yt-dlp page extraction."""
+    if not indices or len(indices) > MAX_GALLERY_ITEMS:
+        raise ValueError(f"Pilih 1 sampai {MAX_GALLERY_ITEMS} media.")
+    chosen = [item for item in items if int(item.get("id") or 0) in set(indices)]
+    if len(chosen) != len(indices):
+        raise RuntimeError("Media Pinterest tidak cocok dengan hasil pemeriksaan. Ambil ulang tautannya.")
+    job_dir = Path(tempfile.mkdtemp(prefix="pinterest-media-", dir=TEMP_ROOT))
+    downloaded: list[Path] = []
+    failures: list[dict] = []
+    total_bytes = 0
+    try:
+        with httpx.Client(timeout=httpx.Timeout(45.0, connect=12.0), follow_redirects=False,
+                          headers={"User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Version/17.0 Mobile/15E148 Safari/604.1",
+                                   "Referer": "https://www.pinterest.com/", "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8"}) as client:
+            for position, item in enumerate(chosen, 1):
+                media_type = item.get("type") or "photo"
+                source: Path | None = None
+                try:
+                    if media_type == "video":
+                        page = item.get("downloadUrl") or url
+                        page, page_platform = _normalise_and_validate(str(page))
+                        if page_platform != "pinterest":
+                            raise RuntimeError("URL halaman Pin tidak valid.")
+                        source, filename, _ = _download_media(page, "video", "max", output_format="original")
+                        suffix = Path(filename or source.name).suffix.lower() or ".mp4"
+                        target = job_dir / f"video-{position:03d}{suffix}"
+                        size = source.stat().st_size
+                        if size <= 0 or size > MAX_GALLERY_VIDEO_BYTES or total_bytes + size > MAX_GALLERY_TOTAL_BYTES:
+                            raise RuntimeError("Ukuran video Pinterest berada di luar batas Petik.")
+                        shutil.copy2(source, target)
+                        downloaded.append(target)
+                        total_bytes += size
+                        source.unlink(missing_ok=True)
+                        if source.parent != job_dir:
+                            shutil.rmtree(source.parent, ignore_errors=True)
+                        continue
+                    if media_type != "photo":
+                        raise RuntimeError("Jenis media Pin tidak didukung.")
+                    media_url = str(item.get("url") or "")
+                    if not _safe_pinterest_media_url(media_url):
+                        raise RuntimeError("URL gambar Pinterest bukan CDN publik yang diizinkan.")
+                    suffix = "." + str(item.get("extension") or _image_extension_from_url(media_url) or ".jpg").lstrip(".")
+                    target = job_dir / f"foto-{position:03d}{suffix}"
+                    first = bytearray()
+                    written = 0
+                    with _safe_hosted_media_stream(client, media_url, _safe_pinterest_media_url) as response:
+                        if not response.is_success:
+                            raise RuntimeError(f"CDN gambar Pinterest gagal (HTTP {response.status_code}).")
+                        content_type = (response.headers.get("content-type") or "").split(";", 1)[0].lower()
+                        with target.open("wb") as out:
+                            for chunk in response.iter_bytes():
+                                written += len(chunk)
+                                if written > MAX_GALLERY_FILE_BYTES or total_bytes + written > MAX_GALLERY_TOTAL_BYTES:
+                                    raise RuntimeError("Ukuran foto Pinterest melebihi batas Petik.")
+                                if len(first) < 32:
+                                    first.extend(chunk[:32-len(first)])
+                                out.write(chunk)
+                    if not content_type.startswith("image/") or not _looks_like_image(bytes(first), content_type):
+                        raise RuntimeError("URL Pin tidak mengembalikan berkas gambar yang valid.")
+                    if not written:
+                        raise RuntimeError("CDN Pinterest mengirim foto kosong.")
+                    ext = _extension_from_mime(content_type) or suffix.lstrip(".")
+                    if target.suffix.lower() != f".{ext}":
+                        corrected = target.with_suffix(f".{ext}")
+                        target.replace(corrected)
+                        target = corrected
+                    total_bytes += written
+                    downloaded.append(target)
+                except Exception as exc:
+                    if source is not None:
+                        source.unlink(missing_ok=True)
+                        if source.parent != job_dir:
+                            shutil.rmtree(source.parent, ignore_errors=True)
+                    failures.append({"id": item.get("id"), "type": media_type, "message": str(exc)[:180]})
+        if not downloaded:
+            detail = failures[0]["message"] if failures else "Tidak ada media Pinterest yang berhasil diunduh."
+            raise RuntimeError(detail)
+        return job_dir, downloaded, failures
+    except Exception:
+        shutil.rmtree(job_dir, ignore_errors=True)
+        raise
+
+
+def _download_ytdlp_gallery_items(url: str, platform: str, items: list[dict], indices: list[int], payload: dict | None = None) -> tuple[Path, list[Path], list[dict]]:
+    """Download each selected playlist item through yt-dlp (video + audio merge)."""
+    if not indices or len(indices) > MAX_GALLERY_ITEMS:
+        raise ValueError(f"Pilih 1 sampai {MAX_GALLERY_ITEMS} media.")
+    by_id = {int(item.get("id")): item for item in items if isinstance(item, dict) and item.get("id") is not None}
+    if any(item_id not in by_id for item_id in indices):
+        raise RuntimeError("Pilihan media tidak cocok dengan daftar sumber. Ambil ulang tautannya.")
+    job_dir = Path(tempfile.mkdtemp(prefix=f"{platform}-ytdlp-gallery-", dir=TEMP_ROOT))
+    downloaded: list[Path] = []
+    failures: list[dict] = []
+    total_bytes = 0
+    for position, media_id in enumerate(indices, 1):
+        item = by_id[media_id]
+        media_type = item.get("type") or "video"
+        download_url = item.get("downloadUrl")
+        source: Path | None = None
+        try:
+            if not isinstance(download_url, str):
+                raise RuntimeError("Alamat sumber item tidak tersedia.")
+            normalised_download_url, item_platform = _normalise_and_validate(download_url)
+            if item_platform != platform:
+                raise RuntimeError("Item playlist tidak cocok dengan platform asal.")
+            if media_type == "audio":
+                source, filename, _ = _download_media(
+                    normalised_download_url, "audio", "best", output_format="original", audio_quality="best",
+                )
+            elif media_type == "video":
+                source, filename, _ = _download_media(
+                    normalised_download_url, "video", "max", output_format="original", audio_quality="best",
+                )
+            else:
+                raise RuntimeError("Jenis media playlist tidak didukung.")
+            suffix = Path(filename or source.name).suffix.lower() or (".mp4" if media_type == "video" else ".m4a")
+            limit = MAX_GALLERY_VIDEO_BYTES if media_type == "video" else MAX_GALLERY_FILE_BYTES
+            size = source.stat().st_size
+            if size <= 0 or size > limit:
+                raise RuntimeError("Ukuran media berada di luar batas unduhan Petik.")
+            if total_bytes + size > MAX_GALLERY_TOTAL_BYTES:
+                raise RuntimeError("Total media melebihi batas ukuran unduhan galeri.")
+            target = job_dir / f"{'video' if media_type == 'video' else 'audio'}-{position:03d}{suffix}"
+            shutil.copy2(source, target)
+            downloaded.append(target)
+            total_bytes += size
+            # _download_media owns a per-item temporary directory.
+            source.unlink(missing_ok=True)
+            if source.parent != job_dir:
+                shutil.rmtree(source.parent, ignore_errors=True)
+        except Exception as exc:
+            if source is not None:
+                source.unlink(missing_ok=True)
+                if source.parent != job_dir:
+                    shutil.rmtree(source.parent, ignore_errors=True)
+            failures.append({"id": media_id, "type": media_type, "message": str(exc)[:180] or "Media gagal diunduh."})
+    if not downloaded:
+        shutil.rmtree(job_dir, ignore_errors=True)
+        detail = failures[0].get("message") if failures else "Tidak ada media yang berhasil diunduh."
+        raise RuntimeError(f"Tidak ada media playlist yang berhasil diunduh. {detail}")
+    return job_dir, downloaded, failures
+
+
+def _ytdlp_primary_video_item(info: dict | None, source_index: int = 999, platform: str = "instagram", page_url: str | None = None) -> dict | None:
+    """Return one video attachment beside photos, preferring page re-extraction for audio muxing."""
+    if not isinstance(info, dict):
+        return None
+    direct = _direct_media_urls(info, str(info.get("extractor_key") or platform).lower()).get("video")
+    if not direct:
+        direct = _preview_url(info, str(info.get("extractor_key") or platform).lower())
+    if not isinstance(direct, str) or urlparse(direct).scheme != "https":
+        return None
+    download_page = page_url or info.get("webpage_url") or info.get("original_url")
+    normalised_page = None
+    try:
+        normalised_page, page_platform = _normalise_and_validate(str(download_page or ""))
+        if page_platform != platform:
+            normalised_page = None
+    except Exception:
+        normalised_page = None
+    ext = _video_extension_from_url(direct) or ".mp4"
+    thumbnail = info.get("thumbnail")
+    if not isinstance(thumbnail, str) or urlparse(thumbnail).scheme != "https":
+        thumbnail = None
+    item = {
+        "id": 1, "sourceIndex": source_index, "type": "video", "kind": "video",
+        "url": direct, "directUrl": direct, "thumbnail": thumbnail,
+        "extension": ext.lstrip("."), "filename": f"video-001{ext}", "label": "Video 1",
+        "duration": info.get("duration"),
+    }
+    if normalised_page:
+        item.update({"downloadUrl": normalised_page, "downloadMethod": "yt-dlp"})
+    return item
+
+
+def _safe_pinterest_page_url(value: str) -> bool:
+    try:
+        parsed = urlparse(value)
+        host = (parsed.hostname or "").lower().rstrip(".")
+        return bool(
+            parsed.scheme == "https" and host
+            and (host == "pin.it" or host == "pinterest.com" or host.endswith(".pinterest.com"))
+            and not parsed.username and not parsed.password
+            and (parsed.port is None or parsed.port == 443)
+        )
+    except Exception:
+        return False
+
+
+def _pinterest_public_pin_metadata(url: str) -> tuple[str, dict | None, str]:
+    """Resolve a public Pin with PinResource, then its embedded page state.
+
+    No user cookies or credentials are used. For canonical Pin URLs, try the
+    public resource endpoint first to avoid an unnecessary page round-trip.
+    """
+    if not _safe_pinterest_page_url(url):
+        return url, None, "invalid_url"
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "Accept": "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+        "X-Pinterest-PWS-Handler": "www/[username].js",
+    }
+    session = None
+    client = None
+    try:
+        if HAS_CURL_CFFI and curl_requests is not None:
+            session = curl_requests.Session(impersonate="chrome")
+            request = lambda target, params=None, referer=None: session.get(
+                target, params=params, headers={**headers, **({"Referer": referer} if referer else {})},
+                timeout=12, allow_redirects=False,
+            )
+        else:
+            client = httpx.Client(timeout=httpx.Timeout(12.0, connect=7.0), follow_redirects=False, headers=headers)
+            request = lambda target, params=None, referer=None: client.get(
+                target, params=params, headers=({"Referer": referer} if referer else None),
+            )
+
+        current = url
+        pin_match = re.search(r"/pin/(?:[^/?#]+--)?(\d+)", urlparse(current).path, re.I)
+        pin_id = pin_match.group(1) if pin_match else None
+
+        def fetch_pin_resource(candidate_id: str, referer: str):
+            api_url = "https://www.pinterest.com/resource/PinResource/get/"
+            params = {"data": json.dumps({"options": {"field_set_key": "unauth_react_main_pin", "id": candidate_id}}, separators=(",", ":"))}
+            response = request(api_url, params=params, referer=referer)
+            if int(response.status_code) != 200:
+                return None
+            payload = response.json()
+            resource = payload.get("resource_response") if isinstance(payload, dict) else None
+            data = resource.get("data") if isinstance(resource, dict) else None
+            if isinstance(data, dict) and str(data.get("id") or candidate_id) == candidate_id:
+                return data
+            return None
+
+        if pin_id:
+            try:
+                data = fetch_pin_resource(pin_id, current)
+                if data:
+                    return current, data, "pin_resource"
+            except Exception:
+                pass
+
+        # Resolve pin.it and fetch embedded page state only when the resource
+        # endpoint did not already provide the Pin object.
+        page_html = ""
+        for _ in range(6):
+            if not _safe_pinterest_page_url(current):
+                return url, None, "redirect_rejected"
+            response = request(current)
+            status = int(response.status_code)
+            if status in (301, 302, 303, 307, 308):
+                location = response.headers.get("location")
+                if not location:
+                    break
+                current = urljoin(current, location)
+                continue
+            if status == 200:
+                page_html = str(response.text or "")[:3 * 1024 * 1024]
+            break
+
+        pin_match = re.search(r"/pin/(?:[^/?#]+--)?(\d+)", urlparse(current).path, re.I)
+        resolved_pin_id = pin_match.group(1) if pin_match else None
+        if resolved_pin_id and resolved_pin_id != pin_id:
+            try:
+                data = fetch_pin_resource(resolved_pin_id, current)
+                if data:
+                    return current, data, "pin_resource"
+            except Exception:
+                pass
+
+        if page_html and resolved_pin_id:
+            for match in re.finditer(
+                r'<script\b[^>]*\bid=["\']__PWS_INITIAL_PROPS__["\'][^>]*>(.*?)</script\s*>',
+                page_html, re.I | re.S,
+            ):
+                raw = html_lib.unescape(match.group(1)).strip()
+                try:
+                    state = json.loads(raw)
+                except Exception:
+                    continue
+                redux = state.get("initialReduxState") if isinstance(state, dict) else None
+                pins = redux.get("pins") if isinstance(redux, dict) else None
+                candidate = pins.get(resolved_pin_id) if isinstance(pins, dict) else None
+                if isinstance(candidate, dict) and str(candidate.get("id") or resolved_pin_id) == resolved_pin_id:
+                    return current, candidate, "embedded_pin_state"
+                found = _pinterest_find_pin_record(state, resolved_pin_id)
+                if found:
+                    return current, found, "embedded_resource_state"
+        return current, None, "metadata_unavailable"
+    except Exception:
+        return url, None, "request_failed"
+    finally:
+        try:
+            if session is not None:
+                session.close()
+        except Exception:
+            pass
+        try:
+            if client is not None:
+                client.close()
+        except Exception:
+            pass
+
+def _pinterest_find_pin_record(value, pin_id: str, depth: int = 0, seen: list | None = None) -> dict | None:
+    """Bounded recursive search for a PinResource record in embedded page JSON."""
+    if depth > 24:
+        return None
+    if seen is None:
+        seen = [0]
+    seen[0] += 1
+    if seen[0] > 50000:
+        return None
+    if isinstance(value, dict):
+        if str(value.get("id") or "") == pin_id and isinstance(value.get("images"), dict):
+            return value
+        for child in value.values():
+            found = _pinterest_find_pin_record(child, pin_id, depth + 1, seen)
+            if found:
+                return found
+    elif isinstance(value, list):
+        for child in value:
+            found = _pinterest_find_pin_record(child, pin_id, depth + 1, seen)
+            if found:
+                return found
+    return None
+
+
+def _pinterest_pin_data_items(data: dict, page_url: str) -> list[dict]:
+    """Convert Pinterest PinResource image/video renditions to typed media items."""
+    video_candidates: list[tuple[int, str, dict]] = []
+    def walk_video_lists(value, depth=0):
+        if depth > 20:
+            return
+        if isinstance(value, dict):
+            video_list = value.get("video_list")
+            if isinstance(video_list, dict):
+                for key, item in video_list.items():
+                    if isinstance(item, dict) and isinstance(item.get("url"), str):
+                        candidate = item["url"].replace("\\u0026", "&")
+                        if _safe_pinterest_media_url(candidate) and (_video_extension_from_url(candidate) or ".m3u8" in candidate.lower()):
+                            video_candidates.append((int(item.get("height") or 0), str(key), item))
+            for child in value.values():
+                walk_video_lists(child, depth + 1)
+        elif isinstance(value, list):
+            for child in value:
+                walk_video_lists(child, depth + 1)
+    walk_video_lists(data)
+    if video_candidates:
+        video_candidates.sort(key=lambda item: (item[0], "mp4" in str(item[2].get("url") or "").lower()), reverse=True)
+        best = video_candidates[0][2]
+        direct = str(best.get("url") or "")
+        ext = _video_extension_from_url(direct) or ".mp4"
+        return [{
+            "id": 1, "sourceIndex": 1, "type": "video", "kind": "video",
+            "url": direct, "directUrl": direct, "downloadUrl": page_url,
+            "downloadMethod": "yt-dlp", "thumbnail": None,
+            "extension": ext.lstrip("."), "filename": f"video-001{ext}",
+            "label": "Video 1", "duration": best.get("duration"),
+        }]
+
+    images = data.get("images") if isinstance(data.get("images"), dict) else {}
+    candidates = []
+    for key, rendition in images.items():
+        if not isinstance(rendition, dict) or not isinstance(rendition.get("url"), str):
+            continue
+        candidate = rendition["url"].replace("\\u0026", "&")
+        ext = _image_extension_from_url(candidate)
+        if not ext or not _safe_pinterest_media_url(candidate):
+            continue
+        width = int(rendition.get("width") or 0)
+        height = int(rendition.get("height") or 0)
+        area = width * height
+        candidates.append((area, 1 if str(key).lower() == "orig" else 0, candidate, ext))
+    if not candidates:
+        return []
+    _area, _orig, image_url, ext = max(candidates, key=lambda item: (item[0], item[1]))
+    return [{
+        "id": 1, "sourceIndex": 1, "type": "photo", "kind": "image",
+        "url": image_url, "directUrl": image_url, "downloadMethod": "direct",
+        "thumbnail": image_url, "extension": ext.lstrip("."),
+        "filename": f"foto-001{ext}", "label": "Foto 1",
+    }]
+
+
+def _pinterest_media_items(url: str, info: dict | None) -> list[dict]:
+    """Resolve Pinterest Pins with gallery-dl, yt-dlp and a public PinResource fallback."""
+    items = _gallery_list_media(url, "pinterest")
+    if len(items) > 1:
+        page_url = url
+        for item in items:
+            if item.get("type") == "video":
+                item.setdefault("downloadUrl", page_url)
+                item.setdefault("downloadMethod", "yt-dlp")
+        return _normalise_media_items(items)
+
+    page_url = url
+    if isinstance(info, dict):
+        candidate_page = info.get("webpage_url") or info.get("original_url") or url
+        try:
+            candidate_page, page_platform = _normalise_and_validate(str(candidate_page))
+            if page_platform == "pinterest":
+                page_url = candidate_page
+        except Exception:
+            pass
+
+    if isinstance(info, dict):
+        formats = _media_formats(info)
+        has_video_format = any(
+            isinstance(fmt, dict) and _codec_present(fmt.get("vcodec"))
+            and (_safe_preview_url(fmt.get("url")) or fmt.get("manifest_url"))
+            for fmt in formats
+        )
+        direct_video = _preview_url(info, "pinterest")
+        root_url = info.get("url") if isinstance(info.get("url"), str) else ""
+        if not direct_video and _is_direct_video_url(root_url):
+            direct_video = _safe_preview_url(root_url)
+        info_ext = str(info.get("ext") or Path(urlparse(root_url).path).suffix.lstrip(".") or "").lower()
+        if has_video_format or direct_video or info_ext in {item.lstrip(".") for item in DIRECT_VIDEO_EXTENSIONS}:
+            direct_video = direct_video or next((
+                _safe_preview_url(fmt.get("url")) for fmt in formats
+                if isinstance(fmt, dict) and _codec_present(fmt.get("vcodec")) and _safe_preview_url(fmt.get("url"))
+            ), None)
+            if direct_video:
+                ext = _video_extension_from_url(direct_video) or ".mp4"
+                video = {
+                    "id": 1, "sourceIndex": 1, "type": "video", "kind": "video",
+                    "url": direct_video, "directUrl": direct_video, "downloadUrl": page_url,
+                    "downloadMethod": "yt-dlp", "thumbnail": _safe_preview_url(info.get("thumbnail")),
+                    "extension": ext.lstrip("."), "filename": f"video-001{ext}",
+                    "label": "Video 1", "duration": info.get("duration"),
+                }
+                return _normalise_media_items([video])
+
+        # Typed image metadata from yt-dlp remains the fast path when present.
+        image_candidates: list[str] = []
+        if root_url and (_image_extension_from_url(root_url) or info_ext in {x.lstrip(".") for x in IMAGE_EXTENSIONS}):
+            image_candidates.append(root_url)
+        thumbnails = info.get("thumbnails") if isinstance(info.get("thumbnails"), list) else []
+        thumbnails = sorted(
+            (item for item in thumbnails if isinstance(item, dict) and isinstance(item.get("url"), str)),
+            key=lambda item: int(item.get("width") or 0) * int(item.get("height") or 0), reverse=True,
+        )
+        image_candidates.extend(item["url"] for item in thumbnails)
+        if info.get("thumbnail"):
+            image_candidates.append(str(info["thumbnail"]))
+        for candidate in image_candidates:
+            ext = _image_extension_from_url(candidate)
+            if ext and _safe_pinterest_media_url(candidate):
+                photo = {
+                    "id": 1, "sourceIndex": 1, "type": "photo", "kind": "image",
+                    "url": candidate, "directUrl": candidate, "downloadMethod": "direct",
+                    "thumbnail": candidate, "extension": ext.lstrip("."),
+                    "filename": f"foto-001{ext}", "label": "Foto 1",
+                }
+                # Use PinResource/embedded state to upgrade thumbnail-only results
+                # to the largest source rendition when the public resolver responds.
+                canonical, pin_data, _source = _pinterest_public_pin_metadata(page_url)
+                resolved = _pinterest_pin_data_items(pin_data, canonical) if isinstance(pin_data, dict) else []
+                if resolved:
+                    # PinResource can prove that the apparent image is only a
+                    # video's poster; trust its typed media classification.
+                    return _normalise_media_items(resolved)
+                return _normalise_media_items([photo])
+
+    # Important: the resolver also runs when yt-dlp returns no info object, which
+    # is the exact path used by image-only Pins on some extractor versions.
+    canonical, pin_data, _source = _pinterest_public_pin_metadata(page_url)
+    resolved = _pinterest_pin_data_items(pin_data, canonical) if isinstance(pin_data, dict) else []
+    if resolved:
+        return _normalise_media_items(resolved)
+
+    # Keep gallery-dl as last public fallback; preserve its single typed item.
+    return _normalise_media_items(items)
+
+def _reddit_public_page(url: str) -> tuple[str, str]:
+    """Fetch a public Reddit page without user login/cookies; report safe diagnostics."""
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "Accept": "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    current = url
+    session = None
+    client = None
+    tried_old_reddit = False
+    try:
+        if HAS_CURL_CFFI and curl_requests is not None:
+            session = curl_requests.Session(impersonate="chrome")
+            request = lambda target: session.get(target, headers=headers, timeout=18, allow_redirects=False)
+        else:
+            client = httpx.Client(timeout=httpx.Timeout(18.0, connect=8.0), follow_redirects=False, headers=headers)
+            request = lambda target: client.get(target)
+        for _ in range(6):
+            parsed = urlparse(current)
+            host = (parsed.hostname or "").lower().rstrip(".")
+            if parsed.scheme != "https" or not (host == "reddit.com" or host.endswith(".reddit.com") or host == "redd.it"):
+                _set_reddit_public_diagnostics(lastOutcome="redirect_rejected", lastStage="page_redirect", lastBlockType="unsafe_redirect")
+                return current, ""
+            response = request(current)
+            status = int(response.status_code)
+            content_type = response.headers.get("content-type") or ""
+            if status in (301, 302, 303, 307, 308):
+                location = response.headers.get("location")
+                if not location:
+                    _set_reddit_public_diagnostics(lastOutcome="redirect_error", lastHttpStatus=status, lastStage="page_redirect", lastContentType=content_type)
+                    break
+                current = urljoin(current, location)
+                continue
+            if status != 200:
+                # Best-effort first-party HTML fallback only. This does not add
+                # credentials or attempt to circumvent Reddit's access controls.
+                if not tried_old_reddit and status in (403, 404, 429, 500, 502, 503, 504) and host in {"www.reddit.com", "reddit.com"}:
+                    tried_old_reddit = True
+                    current = parsed._replace(netloc="old.reddit.com").geturl()
+                    continue
+                outcome = "rate_limited" if status == 429 else "blocked" if status == 403 else "upstream_error" if status >= 500 else "http_error"
+                _set_reddit_public_diagnostics(lastOutcome=outcome, lastHttpStatus=status, lastStage="page_fetch", lastContentType=content_type,
+                                               lastBlockType="http_403" if status == 403 else "http_429" if status == 429 else None)
+                break
+            page_html = str(response.text or "")[:4 * 1024 * 1024]
+            lowered = page_html[:200000].lower()
+            block_type = None
+            if "captcha" in lowered or "verify you are human" in lowered:
+                block_type = "captcha"
+            elif "js_challenge" in lowered or "javascript challenge" in lowered or "challenge-platform" in lowered:
+                block_type = "javascript_challenge"
+            elif "robot check" in lowered or "blocked by network security" in lowered:
+                block_type = "anti_bot_block"
+            _set_reddit_public_diagnostics(lastOutcome="page_received", lastHttpStatus=200, lastStage="page_fetch", lastContentType=content_type, lastBlockType=block_type)
+            return current, page_html
+    except Exception:
+        _set_reddit_public_diagnostics(lastOutcome="request_failed", lastStage="page_fetch", lastBlockType="network_error")
+    finally:
+        try:
+            if session is not None:
+                session.close()
+        except Exception:
+            pass
+        try:
+            if client is not None:
+                client.close()
+        except Exception:
+            pass
+    return current, ""
+
+
+def _reddit_json_media_items_from_data(data: dict) -> list[dict]:
+    """Extract post-scoped image/video/gallery media from Reddit's public JSON shape."""
+    if not isinstance(data, dict):
+        return []
+    video_urls: list[str] = []
+    image_urls: list[str] = []
+    for container in (data.get("secure_media"), data.get("media")):
+        if isinstance(container, dict):
+            reddit_video = container.get("reddit_video")
+            if isinstance(reddit_video, dict):
+                for key in ("fallback_url", "dash_url", "hls_url"):
+                    value = reddit_video.get(key)
+                    if isinstance(value, str):
+                        video_urls.append(html_lib.unescape(value).replace("&amp;", "&"))
+    preview = data.get("preview")
+    images = preview.get("images") if isinstance(preview, dict) else None
+    # Reddit preview images for a video are thumbnails, not extra photo attachments.
+    if not video_urls and isinstance(images, list):
+        for image in images:
+            if not isinstance(image, dict):
+                continue
+            for source in [image.get("source"), *(image.get("resolutions") or [])]:
+                if isinstance(source, dict) and isinstance(source.get("url"), str):
+                    image_urls.append(html_lib.unescape(source["url"]).replace("&amp;", "&"))
+    metadata = data.get("media_metadata")
+    gallery_data = data.get("gallery_data")
+    if isinstance(metadata, dict):
+        gallery_items = gallery_data.get("items") if isinstance(gallery_data, dict) else []
+        ordered = [str(item.get("media_id")) for item in gallery_items if isinstance(item, dict)] if isinstance(gallery_items, list) else []
+        for media_id in ordered + [key for key in metadata if key not in ordered]:
+            media = metadata.get(media_id)
+            source = media.get("s") if isinstance(media, dict) else None
+            if isinstance(source, dict):
+                value = source.get("u") or source.get("gif")
+                if isinstance(value, str):
+                    image_urls.append(html_lib.unescape(value).replace("&amp;", "&"))
+    if not video_urls:
+        for key in ("url_overridden_by_dest", "url"):
+            value = data.get(key)
+            if isinstance(value, str):
+                ext = _image_extension_from_url(value)
+                if ext:
+                    image_urls.append(value)
+    items: list[dict] = []
+    seen: set[str] = set()
+    video_urls.sort(key=lambda value: (0 if re.search(r"DASH_\d+\.mp4", value, re.I) or _video_extension_from_url(value) == ".mp4" else 1))
+    for value in video_urls:
+        if not _safe_reddit_media_url(value) or not (_video_extension_from_url(value) or "DASH_" in value or "HLSPlaylist" in value):
+            continue
+        key = _media_url_key(value)
+        if key in seen:
+            continue
+        seen.add(key)
+        ext = _video_extension_from_url(value) or ".mp4"
+        items.append({"id": 1, "sourceIndex": 1, "type": "video", "kind": "video", "url": value,
+                      "directUrl": value, "downloadMethod": "direct", "extension": ext.lstrip("."),
+                      "filename": f"video-001{ext}", "label": "Video 1"})
+        break
+    for value in image_urls:
+        if not _safe_reddit_media_url(value):
+            continue
+        ext = _image_extension_from_url(value)
+        if not ext:
+            continue
+        key = _media_url_key(value)
+        if key in seen:
+            continue
+        seen.add(key)
+        items.append({"id": len(items) + 1, "sourceIndex": len(items) + 1, "type": "photo", "kind": "image",
+                      "url": value, "directUrl": value, "downloadMethod": "direct", "thumbnail": value,
+                      "extension": ext.lstrip("."), "filename": f"foto-{len(items)+1:03d}{ext}",
+                      "label": f"Foto {len(items)+1}"})
+        if len(items) >= MAX_GALLERY_ITEMS:
+            break
+    return _normalise_media_items(items)
+
+
+def _reddit_public_media_items_from_html(page_html: str, page_url: str) -> list[dict]:
+    """Parse public Reddit OG tags, Shreddit player attributes and embedded JSON."""
+    if not page_html:
+        return []
+    text = html_lib.unescape(page_html).replace(r"\/", "/").replace(r"\u0026", "&").replace(r"\u003d", "=")
+    video_urls: list[str] = []
+    image_urls: list[str] = []
+    for tag in re.findall(r"<meta\b[^>]*>", text, re.I):
+        prop = re.search(r"\b(?:property|name)\s*=\s*([\"'])(.*?)\1", tag, re.I)
+        content = re.search(r"\bcontent\s*=\s*([\"'])(.*?)\1", tag, re.I)
+        if not prop or not content:
+            continue
+        key = prop.group(2).lower()
+        value = html_lib.unescape(content.group(2)).replace("&amp;", "&")
+        if key in {"og:video", "og:video:url", "og:video:secure_url", "twitter:player:stream"}:
+            video_urls.append(value)
+        elif key in {"og:image", "og:image:url", "twitter:image"}:
+            image_urls.append(value)
+    # Shreddit can include signed streams on a custom player element.
+    for tag in re.findall(r"<shreddit-player\b[^>]*>", text, re.I):
+        for attr, _quote, value in re.findall(r"([\w:-]+)\s*=\s*([\"'])(.*?)\2", tag, re.I):
+            attr = attr.lower()
+            value = html_lib.unescape(value).replace("&amp;", "&")
+            if attr in {"src", "src-hls", "hls-url", "dash-url", "video-url", "playback-url", "playback-hls-url"}:
+                video_urls.append(value)
+            elif attr in {"poster", "thumbnail", "preview"}:
+                image_urls.append(value)
+    for raw in re.findall(r'"(?:fallback_url|dash_url|hls_url|scrubber_media_url|playbackHlsUrl|playbackDashUrl)"\s*:\s*"((?:\\.|[^"\\])*)"', text):
+        try:
+            value = json.loads('"' + raw + '"')
+        except Exception:
+            value = raw.replace(r"\/", "/").replace(r"\u0026", "&")
+        if value:
+            video_urls.append(value)
+    for raw in re.findall(r'https?[^\s"<>\\]+', text):
+        value = raw.replace(r"\/", "/").replace(r"\u0026", "&").replace("&amp;", "&")
+        host = (urlparse(value).hostname or "").lower()
+        if host == "v.redd.it" and (_video_extension_from_url(value) or "DASH_" in value or "HLSPlaylist" in value):
+            video_urls.append(value)
+        elif host in {"i.redd.it", "preview.redd.it", "external-preview.redd.it"} and _image_extension_from_url(value):
+            image_urls.append(value)
+    # Search known application/json payloads for the same post-scoped objects.
+    for match in re.finditer(r"<script\b[^>]*type=[\"']application/(?:ld\+)?json[\"'][^>]*>(.*?)</script\s*>", text, re.I | re.S):
+        raw = match.group(1).strip()
+        if not raw or len(raw) > 3 * 1024 * 1024:
+            continue
+        try:
+            payload = json.loads(raw)
+        except Exception:
+            continue
+        stack = [payload]
+        visited = 0
+        while stack and visited < 30000:
+            node = stack.pop()
+            visited += 1
+            if isinstance(node, dict):
+                media = _reddit_json_media_items_from_data(node)
+                if media:
+                    return media
+                stack.extend(value for value in node.values() if isinstance(value, (dict, list)))
+            elif isinstance(node, list):
+                stack.extend(value for value in node if isinstance(value, (dict, list)))
+    items: list[dict] = []
+    seen: set[str] = set()
+    video_urls.sort(key=lambda value: (0 if re.search(r"DASH_\d+\.mp4", value, re.I) or _video_extension_from_url(value) == ".mp4" else 1))
+    for value in video_urls:
+        value = value.replace(r"\u0026", "&").replace("&amp;", "&")
+        if not _safe_reddit_media_url(value) or not (_video_extension_from_url(value) or "DASH_" in value or "HLSPlaylist" in value):
+            continue
+        key = _media_url_key(value)
+        if key in seen:
+            continue
+        seen.add(key)
+        ext = _video_extension_from_url(value) or ".mp4"
+        items.append({"id": 1, "sourceIndex": 1, "type": "video", "kind": "video", "url": value,
+                      "directUrl": value, "downloadMethod": "direct", "extension": ext.lstrip("."),
+                      "filename": f"video-001{ext}", "label": "Video 1"})
+        break
+    if not items:
+        for value in image_urls:
+            if not _safe_reddit_media_url(value):
+                continue
+            ext = _image_extension_from_url(value)
+            if not ext:
+                continue
+            key = _media_url_key(value)
+            if key in seen:
+                continue
+            seen.add(key)
+            items.append({"id": len(items) + 1, "sourceIndex": len(items) + 1, "type": "photo", "kind": "image",
+                          "url": value, "directUrl": value, "downloadMethod": "direct", "thumbnail": value,
+                          "extension": ext.lstrip("."), "filename": f"foto-{len(items)+1:03d}{ext}",
+                          "label": f"Foto {len(items)+1}"})
+            if len(items) >= MAX_GALLERY_ITEMS:
+                break
+    return _normalise_media_items(items)
+
+
+def _reddit_public_json_fallback(url: str) -> list[dict]:
+    """Try Reddit's post JSON endpoint separately after the public HTML attempt."""
+    try:
+        final_url = url
+        parsed = urlparse(final_url)
+        # The HTML fetch already followed shortlinks. If it could not resolve
+        # a /s/ route, the JSON endpoint has no canonical post ID to query.
+        if parsed.hostname == "redd.it" or re.search(r"/s/[^/]+/?$", parsed.path):
+            return []
+        if parsed.scheme != "https" or not (parsed.hostname == "reddit.com" or (parsed.hostname or "").endswith(".reddit.com")):
+            return []
+        path = parsed.path.rstrip("/")
+        if not path or path.endswith("/s"):
+            return []
+        json_url = f"https://www.reddit.com{path}/.json?raw_json=1"
+        headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
+                   "Accept": "application/json,text/plain,*/*", "Referer": final_url}
+        if HAS_CURL_CFFI and curl_requests is not None:
+            with curl_requests.Session(impersonate="chrome") as session:
+                response = session.get(json_url, headers=headers, timeout=12, allow_redirects=False)
+                status = int(response.status_code)
+                content_type = response.headers.get("content-type") or ""
+                if status != 200:
+                    _set_reddit_public_diagnostics(lastOutcome="rate_limited" if status == 429 else "blocked" if status == 403 else "json_http_error",
+                                                   lastHttpStatus=status, lastStage="json_fetch", lastContentType=content_type,
+                                                   lastBlockType="http_403" if status == 403 else "http_429" if status == 429 else None)
+                    return []
+                payload = response.json()
+        else:
+            with httpx.Client(timeout=httpx.Timeout(12.0, connect=8.0), headers=headers, follow_redirects=False) as client:
+                response = client.get(json_url)
+                status = int(response.status_code)
+                content_type = response.headers.get("content-type") or ""
+                if status != 200:
+                    _set_reddit_public_diagnostics(lastOutcome="rate_limited" if status == 429 else "blocked" if status == 403 else "json_http_error",
+                                                   lastHttpStatus=status, lastStage="json_fetch", lastContentType=content_type,
+                                                   lastBlockType="http_403" if status == 403 else "http_429" if status == 429 else None)
+                    return []
+                payload = response.json()
+        # Reddit's classic endpoint returns a listing array; crossposts are
+        # inspected in their displayed order, then the primary post.
+        posts = []
+        if isinstance(payload, list):
+            for listing in payload:
+                children = ((listing or {}).get("data") or {}).get("children") or [] if isinstance(listing, dict) else []
+                posts.extend(child.get("data") for child in children if isinstance(child, dict) and isinstance(child.get("data"), dict))
+        elif isinstance(payload, dict):
+            posts = [payload]
+        for post in posts:
+            if not isinstance(post, dict):
+                continue
+            result = _reddit_json_media_items_from_data(post)
+            if result:
+                _set_reddit_public_diagnostics(lastOutcome="json_media_found", lastHttpStatus=200, lastStage="json_parse", lastContentType="application/json", lastBlockType=None)
+                return result
+            crossposts = post.get("crosspost_parent_list")
+            if isinstance(crossposts, list):
+                for parent in crossposts:
+                    result = _reddit_json_media_items_from_data(parent)
+                    if result:
+                        return result
+        _set_reddit_public_diagnostics(lastOutcome="no_media", lastHttpStatus=200, lastStage="json_parse", lastContentType="application/json")
+    except Exception:
+        _set_reddit_public_diagnostics(lastOutcome="request_failed", lastStage="json_fetch", lastBlockType="json_error")
+    return []
+
+
+def _reddit_public_media_items(url: str) -> list[dict]:
+    _set_reddit_public_diagnostics(lastOutcome="running", lastHttpStatus=None, lastStage="start", lastContentType=None, lastBlockType=None)
+    try:
+        final_url, page_html = _reddit_public_page(url)
+        items = _reddit_public_media_items_from_html(page_html, final_url)
+        if items:
+            _set_reddit_public_diagnostics(lastOutcome="html_media_found", lastStage="html_parse", lastBlockType=None)
+            return items
+        items = _reddit_public_json_fallback(final_url or url)
+        if items:
+            return items
+        if REDDIT_PUBLIC_DIAGNOSTICS.get("lastOutcome") in {"page_received", "no_media"}:
+            _set_reddit_public_diagnostics(lastOutcome="no_media", lastStage="html_parse")
+        return []
+    except Exception:
+        _set_reddit_public_diagnostics(lastOutcome="request_failed", lastStage="public_fallback", lastBlockType="parser_error")
+        return []
+
+def _gallery_media_for_post(url: str, platform: str, info: dict | None) -> list[dict]:
+    """Collect mixed media from platform-specific public resolvers and gallery-dl."""
+    items: list[dict] = []
+    if platform == "threads":
+        items.extend(_threads_list_media(url))
+    elif platform == "instagram":
+        items.extend(_instagram_public_media(url))
+        if not items:
+            items.extend(_gallery_list_media(url, platform))
+    elif platform == "facebook":
+        # Prefer gallery-dl's single ordered post manifest when available. If it
+        # cannot enumerate the post, use the stricter ID-scoped Meta photo parser.
+        items.extend(_gallery_list_media(url, platform))
+        if not items:
+            for item in _facebook_public_gallery(url):
+                item = dict(item)
+                item.setdefault("type", "photo")
+                item.setdefault("sourceIndex", item.get("id"))
+                items.append(item)
+    elif platform == "pinterest":
+        items.extend(_pinterest_media_items(url, info))
+    elif platform == "reddit":
+        items.extend(_gallery_list_media(url, platform))
+        if not items:
+            items.extend(_reddit_public_media_items(url))
+    # Add playlist items only when the platform extractor returned a validated
+    # page URL for each entry. yt-dlp then merges separate audio/video streams.
+    if platform not in GALLERY_PLATFORMS and not any(item.get("type") in {"video", "audio"} for item in items):
+        source_offset = max((int(item.get("sourceIndex") or item.get("id") or 0) for item in items), default=0)
+        items.extend(_ytdlp_gallery_media_items(info, platform, source_offset))
+    elif platform in {"instagram", "facebook"} and any(item.get("type") == "photo" for item in items) and not any(item.get("type") == "video" for item in items):
+        source_offset = max((int(item.get("sourceIndex") or item.get("id") or 0) for item in items), default=0)
+        items.extend(_ytdlp_gallery_media_items(info, platform, source_offset))
+        if not any(item.get("type") == "video" for item in items):
+            primary_video = _ytdlp_primary_video_item(info, source_offset + 1, platform, url)
+            if primary_video:
+                items.append(primary_video)
+    return _normalise_media_items(items)
+
+
+MUSIC_LINK_PLATFORMS = {"spotify", "applemusic"}
+SPOTIFY_LINK_HOSTS = {"spotify.com", "open.spotify.com", "spotify.link"}
+APPLE_MUSIC_LINK_HOSTS = {"music.apple.com", "itunes.apple.com", "apple.co"}
+
+
+def _host_matches(host: str, allowed: set[str]) -> bool:
+    host = (host or "").lower().rstrip(".")
+    return any(host == item or host.endswith("." + item) for item in allowed)
+
+
+def _music_page_metadata(html_text: str) -> dict:
+    """Read only public Open Graph metadata; do not inspect authenticated app state."""
+    result: dict[str, str] = {}
+    for tag in re.findall(r"<meta\b[^>]*>", html_text or "", re.I):
+        attrs = {}
+        for key, _quote, value in re.findall(r"([\w:-]+)\s*=\s*([\"'])(.*?)\2", tag, re.I):
+            attrs[key.lower()] = html_lib.unescape(value).replace("&amp;", "&")
+        key = (attrs.get("property") or attrs.get("name") or "").lower()
+        value = attrs.get("content")
+        if key and value:
+            result[key] = value
+    title = result.get("og:title") or result.get("twitter:title")
+    if not title:
+        match = re.search(r"<title[^>]*>(.*?)</title>", html_text or "", re.I | re.S)
+        if match:
+            title = html_lib.unescape(re.sub(r"<[^>]+>", "", match.group(1))).strip()
+    return {
+        "title": title or "",
+        "author": result.get("music:musician") or result.get("og:site_name") or "",
+        "thumbnail": result.get("og:image") or result.get("twitter:image") or "",
+        "description": result.get("og:description") or result.get("description") or "",
+    }
+
+
+def _fetch_apple_music_page(url: str) -> tuple[str, str]:
+    """Follow only first-party Apple Music short links, validating every redirect."""
+    current = url
+    headers = {"User-Agent": "Mozilla/5.0 (compatible; Petik/1.27; +https://taupik15.github.io/petik/)",
+               "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8"}
+    with httpx.Client(timeout=httpx.Timeout(12.0, connect=6.0), follow_redirects=False, headers=headers) as client:
+        for _ in range(6):
+            parsed = urlparse(current)
+            host = (parsed.hostname or "").lower()
+            if parsed.scheme != "https" or not _host_matches(host, APPLE_MUSIC_LINK_HOSTS):
+                raise RuntimeError("Tautan Apple Music mengarah ke alamat yang tidak diizinkan.")
+            response = client.get(current)
+            if response.status_code in (301, 302, 303, 307, 308):
+                location = response.headers.get("location")
+                if not location:
+                    break
+                current = urljoin(current, location)
+                continue
+            response.raise_for_status()
+            if "html" not in (response.headers.get("content-type") or "").lower():
+                raise RuntimeError("Halaman Apple Music tidak mengembalikan metadata HTML.")
+            return current, str(response.text or "")[:3 * 1024 * 1024]
+    raise RuntimeError("Tautan Apple Music tidak dapat diarahkan ke halaman katalog publik.")
+
+
+def _apple_music_lookup(url: str) -> dict | None:
+    parsed = urlparse(url)
+    query = parse_qs(parsed.query)
+    track_ids = query.get("i") or []
+    if not track_ids and re.search(r"/song/", parsed.path, re.I):
+        match = re.search(r"/(\d+)(?:/)?$", parsed.path)
+        if match:
+            track_ids = [match.group(1)]
+    if not track_ids or not str(track_ids[0]).isdigit():
+        return None
+    response = httpx.get("https://itunes.apple.com/lookup", params={"id": str(track_ids[0]), "country": (parsed.path.split("/")[1] if len(parsed.path.split("/")) > 1 and len(parsed.path.split("/")[1]) == 2 else "us")}, timeout=httpx.Timeout(10.0, connect=5.0), headers={"User-Agent": "Petik/1.27"})
+    response.raise_for_status()
+    payload = response.json()
+    results = payload.get("results") if isinstance(payload, dict) else None
+    return next((item for item in results or [] if isinstance(item, dict) and item.get("kind") == "song"), None)
+
+
+def _resolve_spotify_url(url: str) -> str:
+    """Resolve Spotify short/share links only through Spotify-owned HTTPS hosts."""
+    current = url
+    parsed = urlparse(current)
+    host = (parsed.hostname or "").lower()
+    if host == "open.spotify.com":
+        return current
+    if not _host_matches(host, SPOTIFY_LINK_HOSTS):
+        raise RuntimeError("Tautan Spotify tidak valid.")
+    with httpx.Client(timeout=httpx.Timeout(10.0, connect=5.0), follow_redirects=False,
+                      headers={"User-Agent": "Petik/1.27", "Accept": "text/html,application/json;q=0.9,*/*;q=0.8"}) as client:
+        for _ in range(6):
+            parsed = urlparse(current)
+            host = (parsed.hostname or "").lower()
+            if parsed.scheme != "https" or not _host_matches(host, SPOTIFY_LINK_HOSTS):
+                raise RuntimeError("Tautan Spotify mengarah ke alamat yang tidak diizinkan.")
+            response = client.get(current)
+            if response.status_code in (301, 302, 303, 307, 308):
+                location = response.headers.get("location")
+                if not location:
+                    break
+                current = urljoin(current, location)
+                continue
+            response.raise_for_status()
+            if host == "open.spotify.com":
+                return current
+            canonical = re.search(r"<link\b[^>]*rel=[\"']canonical[\"'][^>]*href=[\"'](https://open\.spotify\.com/[^\"']+)", str(response.text or ""), re.I)
+            candidate = html_lib.unescape(canonical.group(1)) if canonical else ""
+            candidate_host = (urlparse(candidate).hostname or "").lower()
+            if candidate and candidate_host == "open.spotify.com":
+                return candidate
+            raise RuntimeError("Tautan singkat Spotify tidak mengarah ke halaman lagu yang didukung.")
+    raise RuntimeError("Tautan Spotify tidak dapat diarahkan ke halaman katalog.")
+
+
+def _inspect_music_link(url: str, platform: str) -> dict:
+    """Resolve safe catalog metadata. Music-service catalog streams are never exposed as download files."""
+    if platform == "spotify":
+        canonical_url = _resolve_spotify_url(url)
+        response = httpx.get("https://open.spotify.com/oembed", params={"url": canonical_url}, timeout=httpx.Timeout(10.0, connect=5.0), headers={"Accept": "application/json", "User-Agent": "Petik/1.27"})
+        response.raise_for_status()
+        payload = response.json()
+        embed_url = ""
+        iframe_src = re.search(r"<iframe\b[^>]*\bsrc=[\"']([^\"']+)", str(payload.get("html") or ""), re.I)
+        if iframe_src:
+            candidate = html_lib.unescape(iframe_src.group(1))
+            parsed_embed = urlparse(candidate)
+            if parsed_embed.scheme == "https" and parsed_embed.hostname == "open.spotify.com" and parsed_embed.path.startswith("/embed/"):
+                embed_url = candidate
+        title = str(payload.get("title") or "Spotify")[:300]
+        author = str(payload.get("author_name") or "")[:180]
+        thumbnail = str(payload.get("thumbnail_url") or "")
+        description = "Metadata katalog dari Spotify oEmbed. Pemutaran tersedia melalui pemutar resmi Spotify bila disediakan."
+        preview_url = None
+    else:
+        final_url, page = _fetch_apple_music_page(url)
+        meta = _music_page_metadata(page)
+        try:
+            item = _apple_music_lookup(final_url)
+        except Exception:
+            item = None
+        title = str((item or {}).get("trackName") or meta.get("title") or "Apple Music")[:300]
+        author = str((item or {}).get("artistName") or meta.get("author") or "")[:180]
+        thumbnail = str((item or {}).get("artworkUrl600") or (item or {}).get("artworkUrl100") or meta.get("thumbnail") or "")
+        preview_url = str((item or {}).get("previewUrl") or "")
+        if preview_url and (urlparse(preview_url).scheme != "https" or not _host_matches(urlparse(preview_url).hostname or "", {"itunes.apple.com"})):
+            preview_url = ""
+        description = "Metadata katalog Apple Music. Pratinjau resmi ditampilkan bila Apple menyediakannya; file lagu penuh tidak diambil dari katalog."
+    return {
+        "success": True, "status": "ready", "service": platform,
+        "title": title, "author": author or None, "thumbnail": thumbnail or None,
+        "duration": None, "previewUrl": None,
+        "directUrls": {"audio": preview_url or None},
+        "videoOptions": [], "audioOptions": [], "mediaItems": [], "photoItems": [],
+        "mediaCounts": {"total": 0, "photos": 0, "videos": 0, "audios": 0},
+        "galleryAvailable": False, "downloadAvailable": False,
+        "downloadUnavailable": True, "previewOnly": bool(preview_url),
+        "sourceUrl": url, "description": description,
+        "embedUrl": embed_url if platform == "spotify" else None,
+    }
+
+
 def _inspect_payload(url: str, platform: str) -> dict:
-    info = _extract_info(url)
-    videos, audios = _available_options(info, platform)
-    title = str(info.get("title") or info.get("id") or "Media")[:300]
+    if platform in MUSIC_LINK_PLATFORMS:
+        return _inspect_music_link(url, platform)
+    info: dict | None = None
+    extraction_error: Exception | None = None
+    try:
+        info = _extract_info(url)
+    except Exception as exc:
+        extraction_error = exc
+
+    media_items = _gallery_media_for_post(url, platform, info)
+    photo_items = _media_photo_alias(media_items)
+    if info is None and not media_items:
+        if extraction_error:
+            raise extraction_error
+        raise RuntimeError("Tidak ada media yang bisa diambil dari tautan ini.")
+
+    videos, audios = _available_options(info, platform) if info else ([], [])
+    video_count = sum(1 for item in media_items if item.get("type") == "video")
+    photo_count = sum(1 for item in media_items if item.get("type") == "photo")
+    audio_count = sum(1 for item in media_items if item.get("type") == "audio")
+    # A post is either one standalone media item, or one multi-item carousel.
+    # Embedded audio belongs to its video and is never exposed as a second Save Audio action.
+    if len(media_items) > 1:
+        videos, audios = [], []
+        # Audio mode is a download action, not a separately attached post item.
+        if video_count or audio_count:
+            audios = [{"id": "extract" if video_count else "original", "label": "Ekstrak audio dari video" if video_count else "Audio asli"}]
+    elif len(media_items) == 1:
+        item_type = media_items[0].get("type")
+        if item_type == "photo":
+            videos, audios = [], []
+        elif item_type == "video":
+            # Keep the video as one post item while exposing an audio-extraction action.
+            audios = [{"id": "extract", "label": "Ekstrak audio dari video"}]
+        elif item_type == "audio":
+            videos = []
+            if not audios:
+                audios = [{"id": "original", "label": "Audio asli"}]
+    elif info:
+        # A single video commonly exposes a separate audio-only format internally.
+        # That format is the video's sound track, not a separate post attachment.
+        direct_audio = _direct_media_urls(info, platform).get("audio")
+        if videos or _preview_url(info, platform):
+            # The audio-only stream is an extraction option for this same video.
+            audios = [{"id": "extract", "label": "Ekstrak audio dari video"}]
+        elif audios and direct_audio:
+            videos = []
+    title = str((info or {}).get("title") or (f"Media · {platform.title()}" if media_items else "Media"))[:300]
     return {
         "success": True,
         "status": "ready",
         "service": platform,
         "title": title,
-        "author": str(info.get("uploader") or info.get("channel") or info.get("artist") or "")[:180] or None,
-        "duration": info.get("duration"),
-        "thumbnail": _safe_thumbnail(info),
-        "previewUrl": _preview_url(info, platform),
+        "author": str((info or {}).get("uploader") or (info or {}).get("channel") or (info or {}).get("artist") or "")[:180] or None,
+        "duration": (info or {}).get("duration"),
+        "thumbnail": _safe_thumbnail(info or {}) or next((item.get("thumbnail") for item in media_items if item.get("thumbnail")), None),
+        "previewUrl": _preview_url(info, platform) if info else None,
+        "previewDirectUrl": _preview_direct_url(info, platform) if info else None,
+        "directUrls": _direct_media_urls(info, platform),
         "videoOptions": videos,
         "audioOptions": audios,
+        "mediaItems": media_items,
+        "photoItems": photo_items,
+        "mediaCounts": {"total": len(media_items), "photos": photo_count, "videos": video_count, "audios": audio_count},
+        "galleryAvailable": bool(media_items),
+        "galleryLimit": MAX_GALLERY_ITEMS,
+        "mediaLimit": MAX_GALLERY_ITEMS,
         "defaultVideoQuality": "max",
         "defaultAudioQuality": "best",
     }
 
 
-def _download_media(url: str, mode: str, quality: str) -> tuple[Path, str, dict]:
-    job_dir = Path(tempfile.mkdtemp(prefix="job-", dir=TEMP_ROOT))
-    outtmpl = str(job_dir / "%(id)s.%(ext)s")
+def _download_gallery_files(url: str, indices: list[int]) -> tuple[Path, list[Path]]:
+    executable = _gallery_command()
+    if not executable:
+        raise RuntimeError("Mesin galeri belum terpasang pada server. Pastikan gallery-dl selesai dipasang saat deployment.")
+    if not indices or len(indices) > MAX_GALLERY_ITEMS:
+        raise ValueError(f"Pilih 1 sampai {MAX_GALLERY_ITEMS} media.")
+    if any(type(index) is not int or index < 1 or index > MAX_GALLERY_SOURCE_ITEMS for index in indices):
+        raise ValueError("Nomor media yang dipilih tidak valid.")
+    job_dir = Path(tempfile.mkdtemp(prefix="gallery-", dir=TEMP_ROOT))
+    command = [executable, "--config-ignore", "--no-input", "--no-colors", "--quiet",
+               "--no-mtime", "--no-skip", "--filesize-max", f"{max(1, max(MAX_GALLERY_FILE_BYTES, MAX_GALLERY_VIDEO_BYTES) // (1024 * 1024))}M",
+               "--range", f"1-{MAX_GALLERY_SOURCE_ITEMS}", "--filter",
+               "num in (" + ",".join(str(i) for i in indices) + ")",
+               "--directory", str(job_dir), "--filename", "{num:>03}.{extension}", "--", url]
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8",
+                                errors="replace", timeout=150, check=False)
+        files = sorted(path for path in job_dir.rglob("*") if path.is_file() and path.suffix.lower() in (IMAGE_EXTENSIONS | VIDEO_EXTENSIONS | AUDIO_EXTENSIONS))
+        if result.returncode not in (0, 1) or not files:
+            detail = (result.stderr or result.stdout or "Extractor galeri tidak menemukan media yang dipilih.").strip().splitlines()[-1][:240]
+            raise RuntimeError(detail or "Gagal mengunduh media dari sumber.")
+        if len(files) > len(indices):
+            files = files[:len(indices)]
+        total = 0
+        for file_path in files:
+            size = file_path.stat().st_size
+            total += size
+            limit = MAX_GALLERY_VIDEO_BYTES if file_path.suffix.lower() in VIDEO_EXTENSIONS else MAX_GALLERY_FILE_BYTES
+            if size <= 0 or size > limit:
+                raise RuntimeError("Ada media yang melebihi batas ukuran per berkas.")
+            if total > MAX_GALLERY_TOTAL_BYTES:
+                raise RuntimeError("Total media melebihi batas ukuran unduhan galeri.")
+        return job_dir, files
+    except Exception:
+        shutil.rmtree(job_dir, ignore_errors=True)
+        raise
+
+
+
+DOWNLOAD_PROGRESS: dict[str, dict] = {}
+DOWNLOAD_PROGRESS_LABELS = {
+    "queued": "Menunggu antrean server",
+    "preparing": "Menyiapkan sumber media",
+    "downloading": "Mengunduh dari sumber",
+    "merging": "Menggabungkan video dan audio",
+    "finalizing": "Merapikan berkas",
+    "ready": "Siap diunduh",
+}
+
+
+def _progress_key(url: str, mode: str) -> str:
+    return f"{mode}|{url}"
+
+
+def _set_download_progress(url: str, mode: str, stage: str, percent: float | None = None) -> None:
+    now = time.time()
+    with state_lock:
+        for key, value in list(DOWNLOAD_PROGRESS.items()):
+            if now - value.get("updatedAt", 0) > 300:
+                DOWNLOAD_PROGRESS.pop(key, None)
+        entry = DOWNLOAD_PROGRESS.setdefault(_progress_key(url, mode), {})
+        entry["stage"] = stage
+        entry["label"] = DOWNLOAD_PROGRESS_LABELS.get(stage, stage)
+        if percent is not None:
+            entry["percent"] = max(0.0, min(100.0, round(float(percent), 1)))
+        elif stage != "downloading":
+            entry.pop("percent", None)
+        entry["updatedAt"] = now
+
+
+def _download_progress_hooks(url: str, mode: str) -> dict:
+    """yt-dlp hooks that report coarse, non-sensitive stages (no URLs or tokens)."""
+    def progress_hook(data: dict) -> None:
+        try:
+            status = data.get("status")
+            if status == "downloading":
+                total = data.get("total_bytes") or data.get("total_bytes_estimate")
+                done = data.get("downloaded_bytes") or 0
+                percent = (done / total * 100.0) if total else None
+                _set_download_progress(url, mode, "downloading", percent)
+            elif status == "finished":
+                _set_download_progress(url, mode, "merging" if mode == "video" else "finalizing")
+        except Exception:
+            pass
+
+    def postprocessor_hook(data: dict) -> None:
+        try:
+            if data.get("status") == "started":
+                _set_download_progress(url, mode, "merging" if mode == "video" else "finalizing")
+            elif data.get("status") == "finished":
+                _set_download_progress(url, mode, "finalizing")
+        except Exception:
+            pass
+
+    return {"progress_hooks": [progress_hook], "postprocessor_hooks": [postprocessor_hook]}
+
+
+def _download_format_selector(platform: str, mode: str, quality: str) -> str:
+    """Choose a stable yt-dlp selector, preferring combined Dailymotion HLS streams.
+
+    Dailymotion often exposes each quality as a muxed stream. Prefer that single
+    format first, then fall back to separate video+audio formats when available.
+    Audio mode still prefers audio-only and falls back to a muxed stream that
+    Petik can extract with FFmpeg after download.
+    """
+    if mode == "audio":
+        return "bestaudio/best"
+    bounded = str(quality or "max").strip().lower()
+    if platform == "dailymotion":
+        if bounded not in {"max", "best"}:
+            try:
+                height = int(bounded)
+                if not 144 <= height <= 4320:
+                    height = 4320
+            except (TypeError, ValueError):
+                height = 4320
+            return f"best[height<={height}]/bestvideo[height<={height}]+bestaudio/best[height<={height}]"
+        return "best/bestvideo+bestaudio"
+    if bounded in {"max", "best"}:
+        return "bestvideo+bestaudio/best"
+    try:
+        height = int(bounded)
+        if not 144 <= height <= 4320:
+            height = 4320
+    except (TypeError, ValueError):
+        height = 4320
+    return f"bestvideo[height<={height}]+bestaudio/best[height<={height}]"
+
+
+def _download_media_impl(url: str, mode: str, quality: str, reuse_info: dict | None = None, output_format: str = "original", audio_quality: str = "best") -> tuple[Path, str, dict]:
     quality = str(quality or "max").strip().lower()
+    output_format = str(output_format or "original").strip().lower()
+    audio_quality = str(audio_quality or "best").strip().lower()
     if quality not in {"max", "best"}:
         try:
             height_limit = int(quality)
@@ -369,18 +4875,18 @@ def _download_media(url: str, mode: str, quality: str) -> tuple[Path, str, dict]
                 quality = "max"
         except ValueError:
             quality = "max"
+    platform = _normalise_and_validate(url)[1]
     if mode == "audio":
-        fmt = "bestaudio/best"
-        postprocessors = [{
-            "key": "FFmpegExtractAudio",
-            "preferredcodec": "mp3",
-            "preferredquality": "0",
-        }]
+        if output_format not in {"original", "mp3", "m4a", "wav", "flac"}:
+            output_format = "original"
+        if audio_quality not in {"best", "320", "256", "192", "128"}:
+            audio_quality = "best"
+        fmt = _download_format_selector("", "audio", quality)
+        postprocessors = []
     else:
-        if quality in {"max", "best"}:
-            fmt = "bestvideo+bestaudio/best"
-        else:
-            fmt = f"bestvideo[height<={quality}]+bestaudio/best[height<={quality}]"
+        if output_format not in {"original", "mp4"}:
+            output_format = "original"
+        fmt = _download_format_selector(platform, "video", quality)
         postprocessors = []
 
     def duration_filter(info: dict, *, incomplete: bool) -> str | None:
@@ -389,57 +4895,165 @@ def _download_media(url: str, mode: str, quality: str) -> tuple[Path, str, dict]
             return f"Durasi melebihi batas {MAX_DURATION_SECONDS // 60} menit."
         return None
 
-    options = _yt_common_options()
-    options.update({
-        "format": fmt,
-        "outtmpl": outtmpl,
-        "match_filter": duration_filter,
-        "max_filesize": MAX_FILE_BYTES,
-        "merge_output_format": "mp4",
-        "postprocessors": postprocessors,
-        "restrictfilenames": True,
-        "windowsfilenames": True,
-        "overwrites": True,
-        "noprogress": True,
-        "concurrent_fragment_downloads": 3,
-        "fragment_retries": 2,
-    })
+    clients = [None]
+    if platform == "youtube":
+        provider = _youtube_provider_status()
+        _refresh_youtube_provider_diagnostics(provider)
+        preferred = _get_cached_youtube_client(url)
+        wpc_ready = bool(
+            _wpc_status().get("runtimeEnabled")
+            and os.getenv("YOUTUBE_POT_PROVIDER_MODE", "bgutil").strip().lower() == "wpc"
+        )
+        clients = _youtube_client_candidates(bool(provider.get("ready")), preferred, wpc_ready)
+        if mode == "audio":
+            clients = [item for item in clients if item != "web_safari_hls"]
+        if reuse_info:
+            # Download straight from the inspected info (no second watch-page hit);
+            # a failure here falls through to a fresh extraction below.
+            clients = ["__reuse__"] + clients
+        _begin_youtube_diagnostics_attempt(provider, "attempting-download")
 
+    last_error = None
+    previous_client = None
+    previous_error_code = None
+    for index, client in enumerate(clients):
+        if client == "web_safari_hls" and _youtube_should_skip_hls_retry(previous_client, previous_error_code):
+            continue
+        reuse_attempt = client == "__reuse__"
+        if reuse_attempt:
+            client = (reuse_info or {}).get("_petik_youtube_client") or next(
+                (item for item in clients if item != "__reuse__"), "mweb")
+        job_dir = Path(tempfile.mkdtemp(prefix="job-", dir=TEMP_ROOT))
+        outtmpl = str(job_dir / "%(id)s.%(ext)s")
+        options = _yt_common_options(platform, client) if platform == "youtube" else _yt_common_options(platform)
+        diagnostic_logger = options.get("logger") if platform == "youtube" else None
+        if platform == "youtube" and client == "web_safari_hls" and mode == "video":
+            # Keep the user's requested height and avoid silent video-only streams.
+            fmt_for_attempt = _youtube_hls_format_selector(quality)
+        else:
+            fmt_for_attempt = fmt
+        options.update(_download_progress_hooks(url, mode))
+        options.update({
+            "format": fmt_for_attempt,
+            "outtmpl": outtmpl,
+            "match_filter": duration_filter,
+            "max_filesize": MAX_FILE_BYTES,
+            "postprocessors": postprocessors,
+            "restrictfilenames": True,
+            "windowsfilenames": True,
+            "overwrites": True,
+            "noprogress": True,
+            "concurrent_fragment_downloads": 3,
+            "fragment_retries": 2,
+        })
+        if mode == "video" and output_format == "mp4":
+            options["merge_output_format"] = "mp4"
+        elif mode == "video" and output_format == "original":
+            options.pop("merge_output_format", None)
+        if platform == "youtube":
+            options.update(YOUTUBE_RETRY_OPTIONS)
+        try:
+            if platform == "youtube":
+                _record_youtube_attempt(str(client), "attempting-download")
+                _update_youtube_diagnostics(lastStrategy=str(client))
+            with YoutubeDL(options) as ydl:
+                if reuse_attempt:
+                    info = ydl.process_ie_result(copy.deepcopy(reuse_info), download=True)
+                else:
+                    info = ydl.extract_info(url, download=True)
+                if not info:
+                    raise RuntimeError("Platform tidak mengembalikan media.")
+                if info.get("_type") == "playlist":
+                    entries = [item for item in (info.get("entries") or []) if item]
+                    if not entries:
+                        raise RuntimeError("Postingan tidak memiliki media yang bisa diunduh.")
+                    info = entries[0]
+
+            candidates = [
+                path for path in job_dir.rglob("*")
+                if path.is_file() and path.suffix.lower() not in (
+                    IMAGE_EXTENSIONS | {".json", ".description", ".vtt", ".srt", ".part", ".ass", ".lrc", ".txt"}
+                )
+            ]
+            if not candidates:
+                raise RuntimeError("Extractor membaca tautan, tetapi berkas media tidak terbentuk.")
+            file_path = max(candidates, key=lambda path: path.stat().st_size)
+            if mode == "audio" and file_path.suffix.lower() in VIDEO_EXTENSIONS:
+                # Several social extractors (notably Pinterest/X) expose one
+                # muxed video URL instead of a distinct audio-only format.
+                # Extract its real audio stream before validating the result.
+                file_path = _extract_audio_from_video_file(file_path)
+            if mode == "audio" and (output_format != "original" or audio_quality != "best"):
+                file_path = _transcode_media_file(
+                    file_path, "audio",
+                    _gallery_settings({"audioFormat": output_format, "audioQuality": audio_quality}),
+                    max_bytes=MAX_FILE_BYTES,
+                )
+            elif mode == "video" and (output_format == "mp4" or quality not in {"max", "best"}):
+                file_path = _transcode_media_file(
+                    file_path, "video",
+                    _gallery_settings({"videoFormat": output_format, "videoQuality": quality}),
+                    max_bytes=MAX_FILE_BYTES,
+                )
+            size = file_path.stat().st_size
+            if size <= 0 or size > MAX_FILE_BYTES:
+                raise RuntimeError(f"Ukuran berkas di luar batas Petik (maksimal {MAX_FILE_BYTES // (1024 * 1024)} MB).")
+            if mode == "audio" and file_path.suffix.lower() not in (AUDIO_EXTENSIONS | {".webm"}):
+                raise RuntimeError("Extractor tidak menghasilkan format audio yang didukung.")
+            if mode == "video" and file_path.suffix.lower() not in {".mp4", ".m4v", ".mov", ".webm", ".mkv"}:
+                raise RuntimeError("Format video hasil ekstraksi tidak didukung.")
+            if platform == "youtube":
+                _record_youtube_attempt(str(client), "download-success")
+                _cache_youtube_client(url, str(client))
+            return file_path, _safe_filename(info, file_path.suffix.lstrip(".") or ("mp3" if mode == "audio" else "mp4")), info
+        except Exception as exc:
+            last_error = exc
+            shutil.rmtree(job_dir, ignore_errors=True)
+            if platform != "youtube":
+                raise
+            observed_429 = bool(getattr(diagnostic_logger, "http_429_seen", False))
+            code = "http_429" if observed_429 else _youtube_error_code(exc)
+            stage = "http_429" if observed_429 else getattr(diagnostic_logger, "last_stage", None)
+            is_rate_limited = observed_429 or code == "http_429"
+            if is_rate_limited:
+                _activate_youtube_cooldown(str(client), stage or "http_429")
+                last_error = RuntimeError(f"YouTube HTTP Error 429: permintaan dari server Petik dibatasi sementara. Detail extractor: {str(exc)[:180]}")
+            previous_client, previous_error_code = str(client), code
+            _record_youtube_attempt(str(client), "download-failed", code, stage=stage)
+            if reuse_attempt and not is_rate_limited:
+                continue  # reused info failed (expired URL etc.): extract fresh next
+            if is_rate_limited or index >= len(clients) - 1 or not _youtube_should_fallback(exc):
+                break
+            _youtube_fallback_pause()
+
+    if platform == "youtube":
+        _finish_youtube_diagnostics("download-failed", _youtube_error_code(last_error))
+    if last_error:
+        raise last_error
+    raise RuntimeError("Unduhan tidak berhasil.")
+
+
+def _download_media(url: str, mode: str, quality: str, output_format: str = "original", audio_quality: str = "best") -> tuple[Path, str, dict]:
+    platform = _normalise_and_validate(url)[1]
+    if platform != "youtube":
+        return _download_media_impl(url, mode, quality, output_format=output_format, audio_quality=audio_quality)
     try:
-        with YoutubeDL(options) as ydl:
-            info = ydl.extract_info(url, download=True)
-            if not info:
-                raise RuntimeError("Platform tidak mengembalikan media.")
-            if info.get("_type") == "playlist":
-                entries = [item for item in (info.get("entries") or []) if item]
-                if not entries:
-                    raise RuntimeError("Postingan tidak memiliki media yang bisa diunduh.")
-                info = entries[0]
-    except Exception:
-        shutil.rmtree(job_dir, ignore_errors=True)
-        raise
+        with YOUTUBE_ATTEMPT_LOCK:
+            followup = _consume_youtube_inspect_cache(url)
+            _youtube_request_gate(allow_recent_inspect_followup=followup)
+            _log_memory("download-start")
+            reuse = _take_youtube_download_info(url)
+            holder = {"info": reuse}
 
-    candidates = [
-        path for path in job_dir.rglob("*")
-        if path.is_file() and path.suffix.lower() not in {
-            ".jpg", ".jpeg", ".webp", ".json", ".description", ".vtt", ".srt", ".part"
-        }
-    ]
-    if not candidates:
-        shutil.rmtree(job_dir, ignore_errors=True)
-        raise RuntimeError("Extractor membaca tautan, tetapi berkas media tidak terbentuk.")
-    file_path = max(candidates, key=lambda path: path.stat().st_size)
-    size = file_path.stat().st_size
-    if size <= 0 or size > MAX_FILE_BYTES:
-        shutil.rmtree(job_dir, ignore_errors=True)
-        raise RuntimeError(f"Ukuran berkas di luar batas Petik (maksimal {MAX_FILE_BYTES // (1024 * 1024)} MB).")
-    if mode == "audio" and file_path.suffix.lower() != ".mp3":
-        shutil.rmtree(job_dir, ignore_errors=True)
-        raise RuntimeError("Konversi audio MP3 tidak selesai. Coba lagi atau pilih video.")
-    if mode == "video" and file_path.suffix.lower() not in {".mp4", ".m4v", ".mov", ".webm", ".mkv"}:
-        shutil.rmtree(job_dir, ignore_errors=True)
-        raise RuntimeError("Format video hasil ekstraksi tidak didukung.")
-    return file_path, _safe_filename(info, "mp3" if mode == "audio" else file_path.suffix.lstrip(".")), info
+            def _run_download():
+                first = holder.pop("info", None)
+                if first:
+                    return _download_media_impl(url, mode, quality, reuse_info=first, output_format=output_format, audio_quality=audio_quality)
+                return _download_media_impl(url, mode, quality, output_format=output_format, audio_quality=audio_quality)
+
+            return _with_youtube_rotation(_run_download, prefer_proxy=(reuse or {}).get("_petik_proxy"))
+    finally:
+        _cleanup_youtube_cookie_file()
 
 
 def _store_file(path: Path, filename: str) -> str:
@@ -450,24 +5064,83 @@ def _store_file(path: Path, filename: str) -> str:
     return token
 
 
-def _error(code: str, message: str, status_code: int = 502, service: str | None = None):
+def _error(
+    code: str,
+    message: str,
+    status_code: int = 502,
+    service: str | None = None,
+    headers: dict[str, str] | None = None,
+):
     context = {"message": message[:350]}
     if service:
         context["service"] = service
-    return JSONResponse({"status": "error", "error": {"code": code, "context": context}}, status_code=status_code)
+    return JSONResponse(
+        {"status": "error", "error": {"code": code, "context": context}},
+        status_code=status_code,
+        headers=headers,
+    )
 
 
 def _extract_error(exc: Exception, platform: str):
-    message = str(exc)[:350] or "Media tidak tersedia."
-    lowered = message.lower()
+    original = str(exc)[:500] or "Media tidak tersedia."
+    lowered = original.lower()
     code = "error.api.content.video.unavailable"
-    if "unsupported url" in lowered or "not supported" in lowered or "belum didukung" in lowered:
+    if platform == "reddit":
+        if "http error 429" in lowered or "rate limit" in lowered or REDDIT_PUBLIC_DIAGNOSTICS.get("lastOutcome") == "rate_limited":
+            return _error("error.api.reddit.rate_limit", "Reddit membatasi permintaan dari server Petik (HTTP 429). Petik menghentikan percobaan ulang otomatis; coba lagi setelah beberapa saat.", 429, platform, {"Retry-After": "60"})
+        if "captcha" in lowered or "challenge" in lowered or REDDIT_PUBLIC_DIAGNOSTICS.get("lastBlockType") in {"captcha", "javascript_challenge", "anti_bot_block"}:
+            return _error("error.api.reddit.challenge", "Reddit menampilkan pemeriksaan anti-bot atau JavaScript challenge kepada server Petik. Tautan masih dapat dibuka di browser, tetapi media belum bisa diambil secara anonim dari server.", 502, platform)
+        if "account authentication is required" in lowered or "login required" in lowered or "403" in lowered or REDDIT_PUBLIC_DIAGNOSTICS.get("lastOutcome") == "blocked":
+            return _error("error.api.reddit.public_access", "Reddit menolak akses publik dari alamat server Petik (HTTP 403 atau autentikasi diperlukan). Petik tidak meminta password atau cookie akun; postingan ini belum bisa diekstrak secara anonim dari server.", 502, platform)
+    status_code = 502
+    response_headers = None
+    if "there is no video in this post" in lowered or "no video in this post" in lowered:
+        code = "error.api.gallery.unavailable"
+        message = "Postingan Instagram ini tidak menyediakan stream video. Petik sudah mencoba extractor foto, tetapi server belum menerima data foto publik. Pastikan postingan bisa dibuka tanpa login; Instagram juga dapat membatasi akses dari server."
+    elif platform == "facebook" and any(term in lowered for term in ("unsupported url", "no formats", "no media", "not supported")):
+        code = "error.api.gallery.unavailable"
+        message = "Facebook tidak mengembalikan data media publik yang bisa dibaca Petik. Periksa apakah tautan dapat dibuka tanpa login; beberapa postingan atau album membatasi akses anonim dari server."
+    elif platform == "youtube" and any(term in lowered for term in (
+        "sign in to confirm you're not a bot", "confirm you're not a bot", "confirm you’re not a bot",
+        "po token", "bgutil", "botguard", "http error 403", "403: forbidden",
+        "youtube gagal pada client yang diuji", "no downloadable formats", "http error 429", "http_429",
+        "age_restricted", "age restricted", "members only", "video unavailable", "this video is not available",
+        "too many requests", "http error 500", "http error 502", "http error 503", "http error 504",
+        "login_required",
+    )):
+        code = "error.api.youtube.restricted"
+        # 429 wins over any later bot-check text from the same extraction attempt.
+        if any(term in lowered for term in ("http error 429", "http_429", "too many requests")):
+            code = "error.api.rate.limit"
+            message = "YouTube mengembalikan HTTP 429 dan membatasi permintaan dari server Petik. Percobaan ulang otomatis dihentikan. Tunggu sampai cooldown selesai sebelum mencoba lagi."
+            status_code = 429
+            retry_after = max(1, _youtube_rate_control_snapshot().get("cooldownRemainingSeconds") or YOUTUBE_RATE_LIMIT_COOLDOWN_SECONDS)
+            response_headers = {"Retry-After": str(retry_after)}
+        elif "sign in to confirm" in lowered or "confirm you're not a bot" in lowered or "confirm you’re not a bot" in lowered:
+            message = "YouTube menolak permintaan publik Petik dengan pemeriksaan anti-bot. Hal ini dapat berkaitan dengan sesi atau reputasi IP server; penyebab pastinya belum dapat dipastikan dari pesan ini saja."
+        elif any(term in lowered for term in ("http error 500", "http error 502", "http error 503", "http error 504")):
+            message = "Server YouTube sedang mengalami gangguan atau gagal merespons. Coba lagi beberapa saat."
+        elif "po token" in lowered or "bgutil" in lowered or "botguard" in lowered:
+            message = "Proses PO Token YouTube belum berhasil. Periksa diagnostik provider pada endpoint /health dan log Render untuk melihat apakah permintaan token benar-benar dijalankan."
+        elif any(term in lowered for term in ("login_required", "age_restricted", "private", "members only", "video unavailable", "this video is not available")):
+            message = "Video YouTube ini kemungkinan privat, dibatasi usia/wilayah, khusus anggota, atau memerlukan login. Petik tidak menggunakan cookie atau login akun secara otomatis."
+        else:
+            message = "Client YouTube yang tersedia tidak memberikan format media yang dapat diunduh. Video mungkin dibatasi atau YouTube hanya memberikan format streaming yang tidak kompatibel."
+    elif "unsupported url" in lowered or "not supported" in lowered or "belum didukung" in lowered:
         code = "error.api.link.unsupported"
+        message = "Jenis tautan ini belum didukung oleh extractor yang tersedia."
     elif "too many requests" in lowered or "429" in lowered or "rate limit" in lowered:
         code = "error.api.rate.limit"
-    elif "private" in lowered or "login" in lowered or "not available" in lowered or "deleted" in lowered:
-        code = "error.api.content.video.unavailable"
-    return _error(code, message, 502, platform)
+        message = "Platform membatasi permintaan sementara. Coba lagi beberapa saat."
+    elif any(term in lowered for term in ("private", "login", "sign in", "not available", "deleted", "403: forbidden", "401: unauthorized")):
+        message = "Konten tidak dapat diakses secara publik tanpa login, atau platform sedang membatasi server Petik."
+    elif "timed out" in lowered or "timeout" in lowered:
+        message = "Platform terlalu lama merespons. Coba lagi beberapa saat."
+    elif "gallery" in lowered and ("not installed" in lowered or "missing" in lowered):
+        message = "Mesin galeri belum tersedia pada server. Periksa status deployment API."
+    else:
+        message = original
+    return _error(code, message, status_code, platform, response_headers)
 
 
 def _acquire(request: Request):
@@ -486,10 +5159,12 @@ def _normalise_request(payload: dict):
         return None, _error("error.api.link.unsupported", str(exc), 400)
 
 
-def _run_download(url: str, platform: str, mode: str, quality: str, request: Request):
+def _run_download(url: str, platform: str, mode: str, quality: str, request: Request, output_format: str = "original", audio_quality: str = "best"):
+    _set_download_progress(url, mode, "preparing")
     try:
-        path, filename, info = _download_media(url, mode, quality)
+        path, filename, info = _download_media(url, mode, quality, output_format=output_format, audio_quality=audio_quality)
         token = _store_file(path, filename)
+        _set_download_progress(url, mode, "ready", 100.0)
         return {
             "status": "tunnel",
             "url": f"{_base_url(request)}/api/file/{token}",
@@ -504,25 +5179,264 @@ def _run_download(url: str, platform: str, mode: str, quality: str, request: Req
 
 @app.get("/")
 def server_info(request: Request):
+    features = ["inspect", "quality-picker", "audio-format-quality", "photo-format-resolution", "video-format-resolution", "original-quality-default"]
+    if SERVICE_ROLE != "social":
+        features.append("youtube-po-token-provider")
+    if SERVICE_ROLE != "youtube":
+        features += ["mixed-media-gallery", "single-media-actions", "multi-media-selection", "mixed-media-zip-download", "threads-public-photo-video-gallery", "audio-video-mux-preservation", "multi-format-per-media-type", "single-video-audio-extraction", "carousel-audio-mode", "pinterest-photo-video-resolver", "reddit-public-html-fallback", "tiktok-video-only-preview", "x-single-video-audio", "spotify-oembed-metadata", "apple-music-catalog-metadata", "apple-music-official-preview"]
+    features.append("temporary-tunnel")
     return {
         "cobalt": {
             "version": f"petik-universal-{APP_VERSION}",
             "url": _base_url(request),
+            "role": SERVICE_ROLE,
             "services": SERVICES,
             "durationLimit": MAX_DURATION_SECONDS,
-            "features": ["inspect", "quality-picker", "audio-mp3", "temporary-tunnel"],
+            "maxFileMB": MAX_FILE_MB,
+            "features": features,
         },
         "git": {"remote": "Petik Universal Extractor"},
     }
 
 
+def _package_available(package_name: str) -> bool:
+    try:
+        from importlib.metadata import version as package_version
+        return bool(package_version(package_name))
+    except Exception:
+        return False
+
+
+def _ytdlp_version() -> str:
+    try:
+        from yt_dlp.version import __version__
+        return str(__version__)
+    except Exception:
+        return "unknown"
+
+
+def _gallery_version() -> str:
+    if not _gallery_command():
+        return "missing"
+    try:
+        from importlib.metadata import version as package_version, PackageNotFoundError
+        try:
+            return package_version("gallery-dl")[:40]
+        except PackageNotFoundError:
+            pass
+    except Exception:
+        pass
+    try:
+        result = subprocess.run([_gallery_command(), "--version"], capture_output=True, text=True, timeout=5, check=False)
+        return (result.stdout or result.stderr or "unknown").strip()[:40]
+    except Exception:
+        return "unknown"
+
+
+# --- v1.21: restart server YouTube dari web Petik --------------------------------
+BOOT_ID = secrets.token_hex(4)
+APP_STARTED_MONOTONIC = time.monotonic()
+RESTART_MIN_UPTIME_SECONDS = _bounded_env_int("YOUTUBE_RESTART_MIN_UPTIME_SECONDS", 300, 60, 3600)
+RESTART_FAILURE_WINDOW_SECONDS = _bounded_env_int("YOUTUBE_RESTART_FAILURE_WINDOW_SECONDS", 1200, 60, 7200)
+RESTART_DELAY_SECONDS = 1.5
+_restart_lock = threading.Lock()
+_restart_scheduled = False
+
+
+def _terminate_process() -> None:
+    """Hentikan proses; Render menjalankan ulang instans (dan start.sh membuat identitas WARP baru)."""
+    try:
+        os.kill(os.getpid(), signal.SIGTERM)
+    except OSError:
+        pass
+    time.sleep(8)
+    os._exit(0)
+
+
+def _youtube_recent_block_state() -> bool:
+    """True bila percobaan YouTube terakhir gagal karena bot-check/429 dalam jendela waktu terakhir."""
+    snap = _youtube_diagnostics_snapshot()
+    if snap.get("lastOutcome") not in {"failed", "cooldown-blocked"}:
+        return False
+    if snap.get("lastErrorCode") not in {"bot_check", "http_429"}:
+        return False
+    try:
+        updated = calendar.timegm(time.strptime(str(snap.get("updatedAt") or ""), "%Y-%m-%dT%H:%M:%SZ"))
+    except ValueError:
+        return False
+    return time.time() - updated <= RESTART_FAILURE_WINDOW_SECONDS
+
+
+def _restart_error(status_code: int, code: str, message: str, retry_after: int | None = None) -> JSONResponse:
+    headers = {"Retry-After": str(retry_after)} if retry_after else None
+    body = {"success": False, "status": "error", "error": {"code": code, "context": {"message": message}}}
+    if retry_after:
+        body["retryAfter"] = retry_after
+    return JSONResponse(body, status_code=status_code, headers=headers)
+
+
+@app.post("/api/youtube/restart")
+def restart_youtube_service(request: Request):
+    """Restart instans ini. Aman dari penyalahgunaan publik:
+    - hanya dari origin yang diizinkan (CORS) bila header Origin ada;
+    - tanpa token: hanya bila YouTube memang baru gagal (bot-check/429) dan proses sudah hidup
+      minimal RESTART_MIN_UPTIME_SECONDS;
+    - dengan token (YOUTUBE_RESTART_TOKEN) boleh kapan saja, tetap dengan uptime minimal 60 dtk;
+    - ditolak bila ada unduhan/pemeriksaan yang sedang berjalan.
+    """
+    global _restart_scheduled
+    if SERVICE_ROLE == "social":
+        return _restart_error(400, "restart.wrong_role", "Server ini khusus sosmed. Restart hanya tersedia di server YouTube.")
+    origin = request.headers.get("origin", "").strip()
+    if origin and origin not in allowed_origins:
+        return _restart_error(403, "restart.origin_denied", "Asal permintaan tidak diizinkan.")
+    if _rate_limited(_client_key(request)):
+        return _restart_error(429, "restart.rate_limited", "Terlalu banyak permintaan. Coba lagi nanti.", 60)
+    expected = (os.getenv("YOUTUBE_RESTART_TOKEN") or "").strip()
+    supplied = (request.headers.get("x-petik-restart-token") or "").strip()
+    token_ok = bool(expected) and bool(supplied) and secrets.compare_digest(expected, supplied)
+    if supplied and expected and not token_ok:
+        return _restart_error(403, "restart.bad_token", "Kode restart salah.")
+    uptime = time.monotonic() - APP_STARTED_MONOTONIC
+    min_uptime = 60 if token_ok else RESTART_MIN_UPTIME_SECONDS
+    if uptime < min_uptime:
+        wait = int(min_uptime - uptime) + 1
+        return _restart_error(409, "restart.too_soon", f"Server baru saja menyala. Tunggu sekitar {wait} detik sebelum restart lagi.", wait)
+    if not token_ok and not _youtube_recent_block_state():
+        return _restart_error(409, "restart.not_needed", "Restart tidak diperlukan: tidak ada kegagalan bot-check/429 YouTube yang baru.")
+    busy = getattr(download_slots, "_value", MAX_CONCURRENT) < MAX_CONCURRENT
+    if busy:
+        return _restart_error(409, "restart.busy", "Server sedang memproses unduhan. Coba lagi sebentar lagi.", 15)
+    with _restart_lock:
+        if _restart_scheduled:
+            return JSONResponse({"success": True, "status": "restarting", "bootId": BOOT_ID, "estimatedSeconds": 60})
+        _restart_scheduled = True
+    threading.Timer(RESTART_DELAY_SECONDS, _terminate_process).start()
+    return JSONResponse({"success": True, "status": "restarting", "bootId": BOOT_ID, "estimatedSeconds": 60},
+                        headers={"Cache-Control": "no-store"})
+
+
 @app.get("/health")
 def health():
+    pot_provider = _bgutil_provider_status()
+    wpc_status = _wpc_status()
+    _refresh_youtube_provider_diagnostics(pot_provider)
+    youtube_diagnostics = _youtube_diagnostics_snapshot()
+    provider_mode = os.getenv("YOUTUBE_POT_PROVIDER_MODE", "bgutil").strip().lower()
+    youtube_diagnostics["providerMode"] = provider_mode
+    youtube_diagnostics["rootCauseHint"] = _youtube_root_cause_hint(youtube_diagnostics)
+    wpc_ready = bool(wpc_status["runtimeEnabled"] and provider_mode == "wpc")
+    effective_provider = "wpc" if wpc_ready else "bgutil-http" if pot_provider["ready"] or pot_provider["enabled"] else "unavailable"
     return {
+        "bootId": BOOT_ID,
+        "uptimeSeconds": int(time.monotonic() - APP_STARTED_MONOTONIC),
+        "restartTokenConfigured": bool((os.getenv("YOUTUBE_RESTART_TOKEN") or "").strip()),
         "success": True,
         "status": "healthy",
         "version": APP_VERSION,
-        "engine": "yt-dlp+ffmpeg",
+        "role": SERVICE_ROLE,
+        "services": SERVICES,
+        "previewDelivery": {
+            "directWhenSafe": True,
+            "youtubeUsesProxy": True,
+            "proxyFallback": True,
+            "note": "Social video preview uses its public CDN directly only when extractor metadata does not require server-only auth headers; otherwise it uses the byte-range proxy.",
+        },
+        "downloadLimits": {
+            "maxFileMB": MAX_FILE_MB,
+            "maxDurationSeconds": MAX_DURATION_SECONDS,
+            "maxDurationMinutes": MAX_DURATION_SECONDS // 60,
+            "maxConcurrentDownloads": MAX_CONCURRENT,
+            "transcodeTimeoutSeconds": TRANSCODE_TIMEOUT_SECONDS,
+            "scope": "youtube-only" if SERVICE_ROLE == "youtube" else "social-only" if SERVICE_ROLE == "social" else "all-services",
+        },
+        "engine": "yt-dlp+gallery-dl+ffmpeg+pot-providers",
+        "ffmpegAvailable": bool(shutil.which("ffmpeg")),
+        "mediaOutputOptions": {
+            "photoFormats": ["original", "jpg", "png", "webp"],
+            "photoMaxSidePixels": ["max", 1600, 1080, 720],
+            "videoFormats": ["original", "mp4"],
+            "videoMaxHeight": ["max", 1080, 720, 480],
+            "audioFormats": ["original", "mp3", "m4a", "wav", "flac"],
+            "audioBitrateKbps": ["best", 320, 256, 192, 128],
+            "default": {"photoFormat": "original", "photoResolution": "max", "videoFormat": "original", "videoQuality": "max", "audioFormat": "original", "audioQuality": "best"},
+        },
+        "youtubePoTokenProvider": effective_provider,
+        "youtubePoTokenProviderMode": provider_mode,
+        "youtubePoTokenProviderEnabled": bool(wpc_ready or pot_provider["enabled"]),
+        "youtubePoTokenProviderReady": bool(wpc_ready or pot_provider["ready"]),
+        "youtubeBgutilProviderEnabled": pot_provider["enabled"],
+        "youtubeBgutilProviderReady": pot_provider["ready"],
+        "youtubePoTokenServerAvailable": pot_provider["serverAvailable"],
+        "youtubePoTokenPluginVersion": pot_provider["pluginVersion"],
+        "youtubePoTokenServerVersion": pot_provider["serverVersion"],
+        "youtubePoTokenServerUptimeSeconds": pot_provider["serverUptimeSeconds"],
+        "youtubePoTokenExpectedVersion": pot_provider["expectedVersion"],
+        "youtubePoTokenClient": "mweb" if (pot_provider["ready"] or wpc_ready) else None,
+        "youtubePoTokenTelemetryAvailable": pot_provider["telemetryAvailable"],
+        "youtubeForceIPv4": os.getenv("YOUTUBE_FORCE_IPV4", "1").strip() == "1",
+        "youtubeWpc": {
+            **wpc_status,
+            "note": (
+                "WPC hanya aktif bila YOUTUBE_WPC_ENABLED=1, mode provider=wpc, plugin 1.1.2, dan Chrome/Chromium tersedia. "
+                "Paket Docker standar tidak memasang browser; profil Dockerfile.wpc adalah opsi eksperimen "
+                "dan tidak direkomendasikan untuk Render Free karena batas RAM/CPU."
+            ),
+            "recommendedForFreePlan": False,
+        },
+        "youtubeCookiesConfigured": _youtube_cookie_configured(),
+        "youtubeProxy": {"configured": bool(_youtube_proxy_pool()), "kind": _youtube_proxy_kind(), **_youtube_proxy_health()},
+        "youtubeWarpRotation": _warp_rotation_status(),
+        "memory": _memory_snapshot(),
+        "youtubeRateControl": _youtube_rate_control_snapshot(),
+        "youtubeRequestPolicy": {
+            "retries": YOUTUBE_RETRY_OPTIONS["retries"],
+            "extractorRetries": YOUTUBE_RETRY_OPTIONS["extractor_retries"],
+            "fragmentRetries": YOUTUBE_RETRY_OPTIONS["fragment_retries"],
+            "fileAccessRetries": YOUTUBE_RETRY_OPTIONS["file_access_retries"],
+            "concurrentFragments": YOUTUBE_RETRY_OPTIONS["concurrent_fragment_downloads"],
+            "scope": "youtube-only; other extractors unchanged",
+        },
+        "youtubeHttpImpersonation": {
+            "available": HAS_CURL_CFFI,
+            "enabled": bool(_youtube_impersonate_target()),
+            "target": _youtube_impersonate_target(),
+        },
+        "youtubeExperimentalOptions": {
+            "playerSkip": _youtube_safe_extractor_overrides().get("player_skip", []),
+            "innertubeHostConfigured": "innertube_host" in _youtube_safe_extractor_overrides(),
+            "innertubeKeyConfigured": "innertube_key" in _youtube_safe_extractor_overrides(),
+            "visitorDataConfigured": "visitor_data" in _youtube_safe_extractor_overrides(),
+            "extraClients": _youtube_extra_clients(),
+        },
+        "renderRuntime": {"detected": os.getenv("RENDER", "").lower() == "true"},
+        "youtubeClientFallbacks": _youtube_client_candidates(bool(pot_provider["ready"]), wpc_ready=wpc_ready),
+        "youtubeDownloadFallbacks": _youtube_client_candidates(bool(pot_provider["ready"]), wpc_ready=wpc_ready),
+        "youtubeDiagnostics": youtube_diagnostics,
+        "ytdlpVersion": _ytdlp_version(),
+        "galleryDlAvailable": bool(_gallery_command()),
+        "galleryDlVersion": _gallery_version(),
+        "galleryPlatforms": sorted(GALLERY_PLATFORMS | {"threads"}),
+        "threadsMediaResolver": "public-page-json-exact-shortcode-final-redirect-mixed-carousel",
+        "threadsPhotoResolver": "public-page-json",
+        "musicLinkMetadata": {"spotify": "official-oembed-no-direct-audio-download", "appleMusic": "public-catalog-metadata-optional-preview-no-drm-bypass"},
+        "instagramMediaResolver": "gallery-dl+logged-out-graphql+page-json-photo-video",
+        "instagramPhotoResolver": "gallery-dl+logged-out-graphql+page-json",
+        "facebookPhotoResolver": "gallery-dl+og-image+post-scoped-json",
+        "mixedMediaAvailable": True,
+        "socialPublicFallbackAvailable": HAS_CURL_CFFI,
+        "instagramPublicFallbackAvailable": HAS_CURL_CFFI,
+        "pinterestMediaResolver": "gallery-dl+yt-dlp+pin-resource+embedded-redux+pinimg-direct",
+        "redditPublicMediaResolver": "gallery-dl+anonymous-page-html+old-reddit-html-best-effort+shreddit-player+post-json-best-effort+reddit-cdn",
+        "redditAnonymousAccessPolicy": "no login/cookie bypass; Reddit may restrict anonymous JSON and HTML access",
+        "redditPublicDiagnostics": dict(REDDIT_PUBLIC_DIAGNOSTICS),
+        "tiktokVideoOnlyPreview": True,
+        "singleVideoAudioExtraction": True,
+        "carouselAudioMode": True,
+        "maxGalleryItems": MAX_GALLERY_ITEMS,
+        "maxGalleryFileMB": MAX_GALLERY_FILE_BYTES // (1024 * 1024),
+        "maxGalleryVideoMB": MAX_GALLERY_VIDEO_BYTES // (1024 * 1024),
+        "maxGalleryTotalMB": MAX_GALLERY_TOTAL_BYTES // (1024 * 1024),
         "javascriptRuntime": "deno" if shutil.which("deno") else "missing",
     }
 
@@ -537,6 +5451,11 @@ def _preview_source(url: str) -> tuple[str, dict]:
             return cached[0], cached[1]
     info = _extract_info(url)
     media_url = _preview_url(info, _normalise_and_validate(url)[1])
+    if info.get("_petik_proxy"):
+        with state_lock:
+            youtube_preview_proxy[url] = info["_petik_proxy"]
+            if len(youtube_preview_proxy) > 256:
+                youtube_preview_proxy.pop(next(iter(youtube_preview_proxy)), None)
     if not media_url:
         raise RuntimeError("Sumber tidak menyediakan stream video langsung untuk pratinjau.")
     headers = {str(k): str(v) for k, v in (info.get("http_headers") or {}).items()}
@@ -568,11 +5487,15 @@ def preview_media(request: Request, url: str):
         range_header = request.headers.get("range")
         if range_header:
             headers["Range"] = range_header
-        req = urllib.request.Request(media_url, headers=headers, method="GET")
-        try:
-            upstream = urllib.request.urlopen(req, timeout=30)
-        except urllib.error.HTTPError as exc:
-            upstream = exc
+        yt_proxy = (youtube_preview_proxy.get(source_url) or _youtube_proxy()) if _platform == "youtube" else None
+        if yt_proxy:
+            upstream = _HttpxUpstream(media_url, headers, yt_proxy)
+        else:
+            req = urllib.request.Request(media_url, headers=headers, method="GET")
+            try:
+                upstream = urllib.request.urlopen(req, timeout=30)
+            except urllib.error.HTTPError as exc:
+                upstream = exc
         status = getattr(upstream, "status", 200)
         content_type = upstream.headers.get("Content-Type", "video/mp4")
         response_headers = {
@@ -603,6 +5526,71 @@ def preview_media(request: Request, url: str):
         preview_slots.release()
         return JSONResponse({"success": False, "error": str(exc)[:300]}, status_code=502)
 
+@app.get("/api/diagnostics/youtube-network")
+def youtube_network_diagnostics(request: Request):
+    """On-demand, fixed-destination reachability probe; no IP or response body is exposed."""
+    global youtube_network_probe_last_monotonic
+    if _rate_limited(_client_key(request)):
+        return _error("error.api.rate.limit", "Terlalu banyak permintaan diagnostik.", 429)
+    now = time.monotonic()
+    with YOUTUBE_NETWORK_PROBE_LOCK:
+        remaining = 120 - (now - youtube_network_probe_last_monotonic)
+        if remaining > 0:
+            return JSONResponse({
+                "success": False, "status": "cooldown",
+                "retryAfterSeconds": max(1, int(round(remaining))),
+                "message": "Tes jaringan YouTube dibatasi maksimal sekali setiap 120 detik.",
+            }, status_code=429)
+        youtube_network_probe_last_monotonic = now
+
+    checks = []
+    for label, target in (
+        ("youtube_watch", "https://www.youtube.com/generate_204"),
+        ("innertube_host", "https://youtubei.googleapis.com/"),
+    ):
+        started = time.monotonic()
+        status = None
+        outcome = "network_error"
+        try:
+            req = urllib.request.Request(
+                target,
+                headers={"User-Agent": "Mozilla/5.0 Petik-Network-Diagnostic/1.25.0", "Accept": "*/*"},
+                method="GET",
+            )
+            with urllib.request.urlopen(req, timeout=8) as response:
+                status = int(response.status)
+                outcome = "rate_limited" if status == 429 else "reachable"
+                response.read(1)
+        except urllib.error.HTTPError as exc:
+            status = int(exc.code)
+            outcome = "rate_limited" if status == 429 else "reachable"
+            try:
+                exc.close()
+            except Exception:
+                pass
+        except Exception:
+            outcome = "network_error"
+        checks.append({
+            "endpoint": label, "statusCode": status, "outcome": outcome,
+            "elapsedMs": max(0, int((time.monotonic() - started) * 1000)),
+        })
+        # A probe that receives 429 stops immediately; do not hit another
+        # YouTube endpoint after the upstream has already asked us to slow down.
+        if outcome == "rate_limited":
+            break
+    rate_limited = any(item["outcome"] == "rate_limited" for item in checks)
+    if rate_limited:
+        limited_endpoint = next((item["endpoint"] for item in checks if item["outcome"] == "rate_limited"), "youtube_network")
+        _activate_youtube_cooldown("network_probe", limited_endpoint)
+    reachable = all(item["outcome"] != "network_error" for item in checks)
+    return JSONResponse({
+        "success": reachable and not rate_limited,
+        "status": "rate_limited" if rate_limited else "reachable" if reachable else "network_error",
+        "checks": checks,
+        "note": "Status 4xx selain 429 hanya membuktikan host merespons; bukan bukti Player API dapat mengekstrak video.",
+    }, status_code=200 if reachable and not rate_limited else 503)
+
+
 @app.post("/api/inspect")
 def inspect_media(payload: dict, request: Request):
     limited = _acquire(request)
@@ -621,6 +5609,144 @@ def inspect_media(payload: dict, request: Request):
         download_slots.release()
 
 
+@app.post("/api/gallery/download")
+def download_gallery(payload: dict, request: Request):
+    limited = _acquire(request)
+    if limited:
+        return limited
+    job_dir: Path | None = None
+    failures: list[dict] = []
+    try:
+        normalised, error = _normalise_request(payload)
+        if error:
+            return error
+        url, platform = normalised
+        if platform in MUSIC_LINK_PLATFORMS:
+            return _error("error.api.gallery.music_metadata_only", "Tautan katalog musik hanya menyediakan metadata dan pratinjau yang diizinkan; bukan file unduhan katalog.", 400, platform)
+        if platform not in ALL_SERVICES:
+            return _error("error.api.gallery.unsupported", "Platform ini belum memiliki extractor galeri campuran Petik.", 400, platform)
+        raw_indices = payload.get("indices")
+        if not isinstance(raw_indices, list) or not raw_indices or len(raw_indices) > MAX_GALLERY_ITEMS:
+            return _error("error.api.gallery.selection", f"Pilih 1 sampai {MAX_GALLERY_ITEMS} media.", 400, platform)
+        if any(type(value) is not int or value < 1 or value > MAX_GALLERY_SOURCE_ITEMS for value in raw_indices) or len(set(raw_indices)) != len(raw_indices):
+            return _error("error.api.gallery.selection", "Daftar pilihan media tidak valid.", 400, platform)
+
+        if platform == "threads":
+            items = _threads_list_media(url)
+            if not items:
+                raise RuntimeError("Media Threads tidak lagi tersedia secara publik. Ambil ulang tautannya.")
+            job_dir, files, failures = _download_meta_media_items(url, platform, items, raw_indices, settings=payload)
+        elif platform in {"instagram", "facebook"}:
+            try:
+                info = _extract_info(url)
+            except Exception:
+                info = None
+            items = _gallery_media_for_post(url, platform, info)
+            if not items:
+                raise RuntimeError("Extractor tidak menemukan item foto/video/audio publik pada postingan ini.")
+            try:
+                job_dir, files, failures = _download_social_gallery_items(url, platform, items, raw_indices, settings=payload)
+            except Exception as direct_error:
+                # Only gallery-dl items can be mapped by sourceIndex; never pass UI IDs blindly.
+                selected_items = [item for item in items if int(item.get("id") or 0) in set(raw_indices)]
+                if any(item.get("downloadMethod") == "yt-dlp" for item in selected_items):
+                    raise direct_error
+                source_indices = _gallery_dl_indices_for_items(url, platform, selected_items)
+                try:
+                    job_dir, files = _download_gallery_files(url, source_indices)
+                    failures = _gallery_download_failures(items, raw_indices, source_indices, files)
+                except Exception as fallback_error:
+                    raise RuntimeError(
+                        f"Unduhan media langsung gagal ({str(direct_error)[:140]}). Fallback gallery-dl juga gagal ({str(fallback_error)[:140]})."
+                    ) from fallback_error
+        elif platform == "pinterest":
+            try:
+                info = _extract_info(url)
+            except Exception:
+                info = None
+            items = _gallery_media_for_post(url, platform, info)
+            if not items:
+                raise RuntimeError("Pinterest tidak mengembalikan URL foto/video publik yang dapat diverifikasi.")
+            job_dir, files, failures = _download_pinterest_media_items(url, items, raw_indices)
+        elif platform == "reddit":
+            gallery_items = _gallery_list_media(url, platform)
+            if gallery_items:
+                source_indices = _gallery_source_indices(gallery_items, raw_indices)
+                job_dir, files = _download_gallery_files(url, source_indices)
+                failures = _gallery_download_failures(gallery_items, raw_indices, source_indices, files)
+            else:
+                items = _reddit_public_media_items(url)
+                if not items:
+                    raise RuntimeError("Reddit membatasi metadata/media untuk akses anonim. Petik tidak meminta cookie atau login; coba lagi nanti jika halaman publik dapat diakses server.")
+                job_dir, files, failures = _download_meta_media_items(url, platform, items, raw_indices, settings=payload)
+        elif platform in GALLERY_PLATFORMS:
+            items = _gallery_list_media(url, platform)
+            if not items:
+                raise RuntimeError("Extractor tidak menemukan daftar media publik untuk tautan ini.")
+            source_indices = _gallery_source_indices(items, raw_indices)
+            job_dir, files = _download_gallery_files(url, source_indices)
+            failures = _gallery_download_failures(items, raw_indices, source_indices, files)
+        else:
+            info = _extract_info(url)
+            items = _ytdlp_gallery_media_items(info, platform)
+            if not items:
+                raise RuntimeError("Extractor tidak menemukan daftar media publik yang dapat diunduh satu per satu.")
+            job_dir, files, failures = _download_ytdlp_gallery_items(url, platform, items, raw_indices, payload)
+
+        # The selected mode is independent from the Carousel media count.
+        requested_mode = str(payload.get("mode") or "all").strip().lower()
+        if requested_mode not in {"all", "video", "audio"}:
+            requested_mode = "all"
+        files, mode_failures = _apply_gallery_mode(files, requested_mode)
+        failures.extend(mode_failures)
+        if not files:
+            detail = failures[0].get("message") if failures else ("Tidak ada foto/video yang cocok untuk mode Video." if requested_mode == "video" else "Tidak ada audio atau video dengan trek audio untuk mode Audio." if requested_mode == "audio" else "Tidak ada media yang berhasil diunduh.")
+            raise RuntimeError(f"Tidak ada media yang berhasil diproses untuk mode {requested_mode}. {detail}")
+
+        # Apply format/resolution/bitrate settings exactly once per selected file.
+        files, setting_failures = _apply_gallery_settings(files, payload)
+        failures.extend(setting_failures)
+        if not files:
+            detail = failures[0].get("message") if failures else "Tidak ada media yang berhasil diproses."
+            raise RuntimeError(f"Tidak ada media yang berhasil diproses dengan pengaturan ini. {detail}")
+
+        zip_requested = bool(payload.get("zip"))
+        if zip_requested:
+            archive = job_dir / "petik-media.zip"
+            with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_STORED) as bundle:
+                for index, file_path in enumerate(files, 1):
+                    suffix = file_path.suffix.lower()
+                    prefix = "video" if suffix in VIDEO_EXTENSIONS else "audio" if suffix in AUDIO_EXTENSIONS else "foto"
+                    bundle.write(file_path, arcname=f"{prefix}-{index:03d}{suffix}")
+            token = _store_file(archive, "petik-media.zip")
+            job_dir = None
+            return {"status": "tunnel", "url": f"{_base_url(request)}/api/file/{token}",
+                    "filename": "petik-media.zip", "count": len(files), "service": platform, "mode": requested_mode,
+                    "failedCount": len(failures), "failures": failures}
+
+        file_results = []
+        for index, file_path in enumerate(files, 1):
+            single_dir = Path(tempfile.mkdtemp(prefix="gallery-file-", dir=TEMP_ROOT))
+            suffix = file_path.suffix.lower()
+            prefix = "video" if suffix in VIDEO_EXTENSIONS else "audio" if suffix in AUDIO_EXTENSIONS else "foto"
+            target = single_dir / (file_path.name[:140] or f"{prefix}-{index:03d}{suffix}")
+            shutil.copy2(file_path, target)
+            token = _store_file(target, target.name)
+            file_results.append({"url": f"{_base_url(request)}/api/file/{token}", "filename": target.name})
+        shutil.rmtree(job_dir, ignore_errors=True)
+        job_dir = None
+        return {"status": "ready", "files": file_results, "count": len(file_results), "service": platform, "mode": requested_mode,
+                "failedCount": len(failures), "failures": failures}
+    except ValueError as exc:
+        return _error("error.api.gallery.selection", str(exc), 400)
+    except Exception as exc:
+        return _extract_error(exc, platform if "platform" in locals() else "gallery")
+    finally:
+        if job_dir is not None:
+            shutil.rmtree(job_dir, ignore_errors=True)
+        download_slots.release()
+
+
 @app.post("/api/download")
 def download_media(payload: dict, request: Request):
     limited = _acquire(request)
@@ -631,11 +5757,15 @@ def download_media(payload: dict, request: Request):
         if error:
             return error
         url, platform = normalised
+        if platform in MUSIC_LINK_PLATFORMS:
+            return _error("error.api.music.metadata_only", "Petik hanya menampilkan metadata dan pratinjau resmi untuk tautan katalog ini; file penuh tidak tersedia untuk diunduh.", 400, platform)
         mode = "audio" if payload.get("mode") == "audio" else "video"
         if mode == "audio" and platform == "soundcloud":
             mode = "audio"
         quality = str(payload.get("quality") or ("best" if mode == "audio" else "max"))
-        return _run_download(url, platform, mode, quality, request)
+        output_format = str(payload.get("format") or "original")
+        audio_quality = str(payload.get("audioQuality") or "best")
+        return _run_download(url, platform, mode, quality, request, output_format, audio_quality)
     finally:
         download_slots.release()
 
@@ -651,29 +5781,78 @@ def cobalt_compatible_extract(payload: dict, request: Request):
             return error
         url, platform = normalised
         mode = "audio" if payload.get("downloadMode") == "audio" or platform == "soundcloud" else "video"
-        quality = str(payload.get("videoQuality") or "720")
-        return _run_download(url, platform, mode, quality, request)
+        quality = str(payload.get("videoQuality") or "max")
+        output_format = str(payload.get("format") or "original")
+        audio_quality = str(payload.get("audioQuality") or "best")
+        return _run_download(url, platform, mode, quality, request, output_format, audio_quality)
     finally:
         download_slots.release()
 
 
+@app.get("/api/progress")
+def download_progress(url: str, mode: str = "video"):
+    """Coarse stage of an in-flight download for this URL (polled by the web app)."""
+    mode = "audio" if mode == "audio" else "video"
+    try:
+        normalised = _normalise_and_validate(url)[0]
+    except Exception:
+        return JSONResponse({"stage": "idle"}, headers={"Cache-Control": "no-store"})
+    with state_lock:
+        entry = dict(DOWNLOAD_PROGRESS.get(_progress_key(normalised, mode)) or {})
+    if not entry or time.time() - entry.get("updatedAt", 0) > 240:
+        return JSONResponse({"stage": "idle"}, headers={"Cache-Control": "no-store"})
+    return JSONResponse(
+        {"stage": entry.get("stage", "idle"), "label": entry.get("label"), "percent": entry.get("percent")},
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+def _expired_file_response(request: Request, message: str, status_code: int):
+    # A browser tapping the Unduh link should see a readable page, not raw JSON.
+    if "text/html" in (request.headers.get("accept") or ""):
+        page = (
+            "<!doctype html><html lang=id><meta charset=utf-8>"
+            "<meta name=viewport content='width=device-width,initial-scale=1'>"
+            "<title>Petik</title><body style=\"font-family:system-ui,sans-serif;background:#f5f1ea;"
+            "color:#3b2a1d;display:grid;place-items:center;min-height:100vh;margin:0;padding:24px;text-align:center\">"
+            f"<div><h2>Berkas tidak tersedia</h2><p>{message}</p>"
+            "<p>Kembali ke Petik, tekan Simpan lagi, lalu unduh sebelum link kedaluwarsa.</p></div></body></html>"
+        )
+        return HTMLResponse(page, status_code=status_code, headers={"Cache-Control": "no-store"})
+    return JSONResponse({"success": False, "error": message}, status_code=status_code)
+
+
 @app.get("/api/file/{token}")
-def download_file(token: str):
+def download_file(token: str, request: Request):
     with state_lock:
         item = active_files.get(token)
     if not item:
-        return JSONResponse({"success": False, "error": "Berkas sudah kedaluwarsa atau tautan tidak valid."}, status_code=404)
+        return _expired_file_response(request, "Berkas sudah kedaluwarsa atau tautan tidak valid.", 404)
     path, filename, expiry = item
     if expiry <= time.time() or not path.is_file():
         with state_lock:
             active_files.pop(token, None)
         shutil.rmtree(path.parent, ignore_errors=True)
-        return JSONResponse({"success": False, "error": "Berkas sudah kedaluwarsa."}, status_code=410)
+        return _expired_file_response(request, "Berkas sudah kedaluwarsa.", 410)
     suffix = path.suffix.lower()
-    media_type = "audio/mpeg" if suffix == ".mp3" else "video/mp4" if suffix in {".mp4", ".m4v"} else "application/octet-stream"
+    media_type = "audio/mpeg" if suffix == ".mp3" else "video/mp4" if suffix in {".mp4", ".m4v"} else "application/zip" if suffix == ".zip" else "image/jpeg" if suffix in {".jpg", ".jpeg"} else "image/png" if suffix == ".png" else "application/octet-stream"
+    # Explicit attachment header is important for cross-origin links on iOS:
+    # the HTML download attribute may be ignored for a different origin, while
+    # Content-Disposition remains the browser's authoritative download signal.
+    safe_name = re.sub(r'[\\/\r\n";]+', "_", str(filename or path.name)).strip(" .") or path.name
+    ascii_name = safe_name.encode("ascii", "ignore").decode("ascii") or "petik-media"
+    quoted_ascii = ascii_name.replace("\\", "_").replace('"', "_")
+    encoded_name = urllib.parse.quote(safe_name, safe="")
+    disposition = "attachment; filename=\"" + quoted_ascii + "\"; filename*=UTF-8''" + encoded_name
     return FileResponse(
         path,
         media_type=media_type,
-        filename=filename,
-        headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"},
+        filename=None,
+        headers={
+            "Content-Disposition": disposition,
+            "Cache-Control": "private, no-store, max-age=0",
+            "X-Content-Type-Options": "nosniff",
+            "Pragma": "no-cache",
+        },
+        content_disposition_type="attachment",
     )
