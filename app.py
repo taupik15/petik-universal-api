@@ -40,7 +40,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from yt_dlp import YoutubeDL
 
-APP_VERSION = "1.22.0"
+APP_VERSION = "1.24.0"
 MAX_GALLERY_ITEMS = max(1, min(30, int(os.getenv("MAX_GALLERY_ITEMS", "20"))))
 MAX_GALLERY_SOURCE_ITEMS = MAX_GALLERY_ITEMS * 2  # Mixed carousels can contain video entries between photos.
 MAX_GALLERY_FILE_BYTES = int(os.getenv("MAX_GALLERY_FILE_MB", "20")) * 1024 * 1024
@@ -716,7 +716,7 @@ def _bgutil_provider_status() -> dict:
         try:
             request = urllib.request.Request(
                 f"{base_url}/ping",
-                headers={"User-Agent": "Petik-Health/1.22.0"},
+                headers={"User-Agent": "Petik-Health/1.24.0"},
             )
             with urllib.request.urlopen(request, timeout=1.2) as response:
                 payload = json.loads(response.read(4096).decode("utf-8", errors="replace"))
@@ -729,7 +729,7 @@ def _bgutil_provider_status() -> dict:
         try:
             request = urllib.request.Request(
                 f"{telemetry_url}/stats",
-                headers={"User-Agent": "Petik-Health/1.22.0"},
+                headers={"User-Agent": "Petik-Health/1.24.0"},
             )
             with urllib.request.urlopen(request, timeout=0.8) as response:
                 candidate = json.loads(response.read(4096).decode("utf-8", errors="replace"))
@@ -2629,29 +2629,80 @@ def _safe_threads_media_url(value: str) -> bool:
         return False
 
 
-def _threads_page_shortcode(url: str, page_html: str) -> str | None:
-    match = re.search(r"(?:/@[^/]+/post/|/t/)([A-Za-z0-9_-]+)", urlparse(url).path)
-    if match:
-        return match.group(1)
-    # /share/ links usually reveal the canonical /@user/post/CODE URL in og:url.
-    for match in re.finditer(r'<meta\b[^>]*(?:property|name)=["\']og:url["\'][^>]*>', page_html, re.I):
-        content = re.search(r'content=["\']([^"\']+)', match.group(0), re.I)
-        if content:
-            canonical = html_lib.unescape(content.group(1))
-            code_match = re.search(r"(?:/@[^/]+/post/|/t/)([A-Za-z0-9_-]+)", urlparse(canonical).path)
-            if code_match:
-                return code_match.group(1)
+def _threads_meta_attributes(tag: str) -> dict[str, str]:
+    """Parse quoted or unquoted HTML attributes without depending on their order."""
+    attrs: dict[str, str] = {}
+    pattern = r'''([\w:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))'''
+    for match in re.finditer(pattern, tag, re.I):
+        key = match.group(1).lower()
+        value = next((part for part in match.groups()[1:] if part is not None), "")
+        attrs[key] = html_lib.unescape(value).strip()
+    return attrs
+
+
+def _threads_shortcode_from_url(value: str) -> str | None:
+    try:
+        parsed = urlparse(value)
+        host = (parsed.hostname or "").lower().rstrip(".")
+        if parsed.scheme and (parsed.scheme != "https" or not (host in THREADS_PAGE_HOSTS or any(host.endswith("." + base) for base in THREADS_PAGE_HOSTS))):
+            return None
+        match = re.search(r"(?:/@[^/]+/post/|/t/)([A-Za-z0-9_-]+)", parsed.path)
+        return match.group(1) if match else None
+    except Exception:
+        return None
+
+
+def _threads_page_shortcode(url: str, page_html: str, final_url: str | None = None) -> str | None:
+    """Resolve a share URL to its canonical post shortcode.
+
+    For /share/ links the short token is not the post shortcode. The canonical
+    metadata and the actual final URL after redirects are the only safe keys
+    for matching the target among the many posts embedded on a Threads page.
+    """
+    direct = _threads_shortcode_from_url(url)
+    if direct:
+        return direct
+
+    metadata_urls: list[str] = []
+    for tag in re.findall(r"<(?:meta|link)\b[^>]*>", page_html, re.I):
+        attrs = _threads_meta_attributes(tag)
+        if tag.lower().startswith("<meta"):
+            key = (attrs.get("property") or attrs.get("name") or "").lower()
+            if key in {"og:url", "twitter:url", "url"} and attrs.get("content"):
+                metadata_urls.append(attrs["content"])
+        else:
+            rel = {part.lower() for part in (attrs.get("rel") or "").split()}
+            if "canonical" in rel and attrs.get("href"):
+                metadata_urls.append(attrs["href"])
+
+    # Page metadata is usually authoritative; the transport URL is the
+    # fallback when a share page omits or misorders canonical metadata.
+    for candidate in metadata_urls + ([final_url] if final_url else []):
+        code = _threads_shortcode_from_url(candidate)
+        if code:
+            return code
+    return None
+
+
+def _threads_post_code(post: dict) -> str | None:
+    for key in ("code", "shortcode", "short_code"):
+        value = post.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
     return None
 
 
 def _threads_collect_post_dicts(page_html: str) -> list[dict]:
-    """Read public post JSON blocks; fail closed when the page layout changes."""
+    """Read media-bearing public post JSON nodes from application/json/data-sjs."""
     scripts = re.finditer(
-        r'<script\b(?=[^>]*(?:\btype=["\']application/json["\']|\bdata-sjs(?:\s|=|>)))[^>]*>(.*?)</script>',
+        r"<script\b(?=[^>]*(?:\btype=['\"]application/json['\"]|\bdata-sjs(?:\s|=|>)))[^>]*>(.*?)</script>",
         page_html, re.I | re.S,
     )
     posts: list[dict] = []
-    media_keys = {"video_versions", "video_dash_manifest", "image_versions2", "carousel_media"}
+    media_keys = {
+        "video_versions", "video_dash_manifest", "image_versions2", "carousel_media",
+        "edge_sidecar_to_children", "display_url", "display_resources", "thumbnail_src",
+    }
     node_count = 0
     for script in scripts:
         try:
@@ -2663,7 +2714,7 @@ def _threads_collect_post_dicts(page_html: str) -> list[dict]:
             item = stack.pop()
             node_count += 1
             if isinstance(item, dict):
-                if isinstance(item.get("code"), str) and media_keys.intersection(item):
+                if _threads_post_code(item) and media_keys.intersection(item):
                     posts.append(item)
                 stack.extend(item.values())
             elif isinstance(item, list):
@@ -2671,43 +2722,114 @@ def _threads_collect_post_dicts(page_html: str) -> list[dict]:
     return posts
 
 
+def _threads_media_entries(post: dict) -> list[dict]:
+    """Return ordered slide records across native Threads and GraphQL shapes."""
+    entries = post.get("carousel_media")
+    if isinstance(entries, list) and entries:
+        return [item for item in entries if isinstance(item, dict)]
+
+    sidecar = post.get("edge_sidecar_to_children")
+    if isinstance(sidecar, dict):
+        edges = sidecar.get("edges")
+        if isinstance(edges, list):
+            output = []
+            for edge in edges:
+                if not isinstance(edge, dict):
+                    continue
+                node = edge.get("node")
+                if isinstance(node, dict):
+                    output.append(node)
+            if output:
+                return output
+        children = sidecar.get("children")
+        if isinstance(children, list):
+            return [item.get("node", item) for item in children if isinstance(item, dict) and isinstance(item.get("node", item), dict)]
+
+    for key in ("children", "items", "media_items"):
+        values = post.get(key)
+        if isinstance(values, list) and values and all(isinstance(item, dict) for item in values):
+            return values
+
+    media = post.get("media")
+    if isinstance(media, dict):
+        nested = _threads_media_entries(media) if media is not post else []
+        if nested:
+            return nested
+        if any(key in media for key in ("video_versions", "video_url", "image_versions2", "display_url")):
+            return [media]
+    return [post]
+
+
 def _threads_best_image(media: dict) -> str | None:
     versions = media.get("image_versions2")
     candidates = versions.get("candidates") if isinstance(versions, dict) else None
-    if not isinstance(candidates, list):
-        return None
     valid: list[tuple[int, str]] = []
-    for candidate in candidates:
-        if not isinstance(candidate, dict):
-            continue
-        candidate_url = candidate.get("url")
-        if not isinstance(candidate_url, str) or not _safe_threads_media_url(candidate_url):
-            continue
-        width = candidate.get("width") if isinstance(candidate.get("width"), (int, float)) else 0
-        height = candidate.get("height") if isinstance(candidate.get("height"), (int, float)) else 0
-        valid.append((int(width * height), candidate_url))
+    if isinstance(candidates, list):
+        for candidate in candidates:
+            if not isinstance(candidate, dict):
+                continue
+            candidate_url = candidate.get("url")
+            if not isinstance(candidate_url, str) or not _safe_threads_media_url(candidate_url):
+                continue
+            width = candidate.get("width") if isinstance(candidate.get("width"), (int, float)) else 0
+            height = candidate.get("height") if isinstance(candidate.get("height"), (int, float)) else 0
+            valid.append((int(width * height), candidate_url))
+
+    for key in ("display_resources", "display_images"):
+        resources = media.get(key)
+        if isinstance(resources, list):
+            for resource in resources:
+                if not isinstance(resource, dict):
+                    continue
+                candidate_url = resource.get("src") or resource.get("url")
+                if not isinstance(candidate_url, str) or not _safe_threads_media_url(candidate_url):
+                    continue
+                width = resource.get("config_width") or resource.get("width") or 0
+                height = resource.get("config_height") or resource.get("height") or 0
+                valid.append((int(width or 0) * int(height or 0), candidate_url))
+
+    for key in ("display_url", "display_src", "thumbnail_src", "image_url"):
+        candidate_url = media.get(key)
+        if isinstance(candidate_url, str) and _safe_threads_media_url(candidate_url):
+            valid.append((0, candidate_url))
     return max(valid, default=(0, None), key=lambda pair: pair[0])[1]
 
 
+def _threads_is_profile_image_url(value: str | None) -> bool:
+    """Reject recognizable Threads/Instagram profile-avatar image paths."""
+    if not isinstance(value, str):
+        return False
+    try:
+        parsed = urlparse(value)
+        path = unquote(parsed.path).lower()
+        query = parsed.query.lower()
+        return bool(
+            re.search(r"/t51\.2885-19(?:/|$)", path)
+            or any(token in path for token in ("profile_pic", "profile-picture", "profile_photo", "/avatar/", "avatar_"))
+            or ("s150x150" in query and "t51.2885-19" in path)
+        )
+    except Exception:
+        return False
+
+
 def _threads_open_graph_items(page_html: str) -> list[dict]:
-    """Conservative fallback for public og:image/og:video data when app JSON changes."""
+    """Very conservative fallback for clearly direct, non-avatar OG media."""
     meta: dict[str, str] = {}
     for tag in re.findall(r"<meta\b[^>]*>", page_html, re.I):
-        attrs = {key.lower(): html_lib.unescape(value) for key, value in re.findall(r'([\w:-]+)\s*=\s*"([^"]*)"', tag, re.I)}
-        attrs.update({key.lower(): html_lib.unescape(value) for key, value in re.findall(r"([\w:-]+)\s*=\s*'([^']*)'", tag, re.I)})
+        attrs = _threads_meta_attributes(tag)
         key = (attrs.get("property") or attrs.get("name") or "").lower()
         value = attrs.get("content")
         if key and value and key not in meta:
-            meta[key] = value.strip()
+            meta[key] = value
     video_url = meta.get("og:video") or meta.get("og:video:url") or meta.get("twitter:player:stream")
     image_url = meta.get("og:image") or meta.get("twitter:image")
     result: list[dict] = []
     if video_url and _safe_threads_media_url(video_url) and _is_direct_video_url(video_url):
         ext = _video_extension_from_url(video_url) or ".mp4"
         result.append({"id": 1, "sourceIndex": 1, "type": "video", "kind": "video", "url": video_url,
-                       "directUrl": video_url, "thumbnail": image_url if image_url and _safe_threads_media_url(image_url) else None,
+                       "directUrl": video_url, "thumbnail": image_url if image_url and _safe_threads_media_url(image_url) and not _threads_is_profile_image_url(image_url) else None,
                        "extension": ext.lstrip("."), "filename": f"video-001{ext}", "label": "Video 1"})
-    elif image_url and _safe_threads_media_url(image_url):
+    elif image_url and _safe_threads_media_url(image_url) and not _threads_is_profile_image_url(image_url):
         ext = _image_extension_from_url(image_url) or ".jpg"
         result.append({"id": 1, "sourceIndex": 1, "type": "photo", "kind": "image", "url": image_url,
                        "directUrl": image_url, "thumbnail": image_url, "extension": ext.lstrip("."),
@@ -2715,39 +2837,69 @@ def _threads_open_graph_items(page_html: str) -> list[dict]:
     return result
 
 
-def _threads_media_items(url: str, page_html: str) -> list[dict]:
-    """Return the target Threads post's ordered photo/video attachments."""
-    posts = _threads_collect_post_dicts(page_html)
-    target = _threads_page_shortcode(url, page_html)
-    selected = next((post for post in posts if post.get("code") == target), None) if target else None
-    if selected is None and not target and len(posts) == 1:
-        selected = posts[0]
-    if selected is None:
-        return _normalise_media_items(_threads_open_graph_items(page_html))
+def _threads_video_url(media: dict) -> str | None:
+    versions = media.get("video_versions")
+    candidates = [item for item in versions if isinstance(item, dict)] if isinstance(versions, list) else []
+    valid = [item for item in candidates if isinstance(item.get("url"), str)
+             and _safe_threads_media_url(item["url"]) and _is_direct_video_url(item["url"])]
+    best = max(valid, key=lambda item: (
+        int(item.get("width") or 0) * int(item.get("height") or 0), int(item.get("type") or 0)
+    )) if valid else None
+    value = best.get("url") if best else media.get("video_url")
+    if isinstance(value, str) and _safe_threads_media_url(value) and _is_direct_video_url(value):
+        return value
+    return None
 
-    media_entries = selected.get("carousel_media")
-    if not isinstance(media_entries, list) or not media_entries:
-        media_entries = [selected]
+
+def _threads_media_items(url: str, page_html: str, final_url: str | None = None) -> list[dict]:
+    """Return only the exact target Threads post's ordered photo/video slides."""
+    posts = _threads_collect_post_dicts(page_html)
+    target = _threads_page_shortcode(url, page_html, final_url=final_url)
+    selected_candidates = [post for post in posts if _threads_post_code(post) == target] if target else []
+
+    if selected_candidates:
+        # Threads may repeat the same post JSON node in multiple payloads. Use
+        # the copy with the most usable media entries rather than the first one.
+        selected = max(selected_candidates, key=lambda post: len(_threads_media_entries(post)))
+    elif not target and len(posts) == 1:
+        selected = posts[0]
+    else:
+        # Never let og:image (often the account avatar) stand in for a post
+        # when structured post data exists but the target could not be matched.
+        if posts:
+            return []
+        return _normalise_media_items(_threads_open_graph_items(page_html))
 
     items: list[dict] = []
     seen: set[str] = set()
-    for source_index, media in enumerate(media_entries, 1):
-        if not isinstance(media, dict):
+    media_entries = _threads_media_entries(selected)
+    # Some mixed Threads payloads put the leading video rendition on the post
+    # object itself while carousel_media contains only the image slides. Include
+    # that post-level video once, before the child slides, if no child exposes a
+    # usable direct video URL. URL-path dedupe below prevents duplicate slides.
+    root_video_url = _threads_video_url(selected)
+    child_video_urls = {
+        _threads_video_url(entry.get("node") if isinstance(entry.get("node"), dict) else entry)
+        for entry in media_entries if isinstance(entry, dict)
+    }
+    if root_video_url and root_video_url not in child_video_urls:
+        media_entries = [selected] + media_entries
+    for source_index, raw_media in enumerate(media_entries, 1):
+        if not isinstance(raw_media, dict):
             continue
-        versions = media.get("video_versions")
-        is_video = (isinstance(versions, list) and bool(versions)) or str(media.get("media_type") or "") == "2" or bool(media.get("video_url"))
+        media = raw_media.get("node") if isinstance(raw_media.get("node"), dict) else raw_media
+        is_video = (
+            str(media.get("media_type") or "") == "2"
+            or media.get("is_video") is True
+            or bool(media.get("video_versions"))
+            or bool(media.get("video_url"))
+        )
         if is_video:
-            candidates = [item for item in (versions or []) if isinstance(item, dict)
-                          and isinstance(item.get("url"), str) and _safe_threads_media_url(item["url"])
-                          and _is_direct_video_url(item["url"])]
-            best = max(candidates, key=lambda item: (
-                int(item.get("width") or 0) * int(item.get("height") or 0), int(item.get("type") or 0)
-            )) if candidates else None
-            media_url = best.get("url") if best else media.get("video_url")
-            if not isinstance(media_url, str) or not _safe_threads_media_url(media_url) or not _is_direct_video_url(media_url):
-                continue  # Never mislabel a video's poster as a photo.
+            media_url = _threads_video_url(media)
+            if not media_url:
+                continue  # A poster/thumbnail is not a downloadable video.
             item_type = "video"
-            extension = _video_extension_from_url(media_url)
+            extension = _video_extension_from_url(media_url) or ".mp4"
             thumbnail = _threads_best_image(media)
         else:
             media_url = _threads_best_image(media)
@@ -2755,6 +2907,8 @@ def _threads_media_items(url: str, page_html: str) -> list[dict]:
             extension = _image_extension_from_url(media_url) if media_url else None
             thumbnail = media_url
         if not media_url or not _safe_threads_media_url(media_url):
+            continue
+        if item_type == "photo" and _threads_is_profile_image_url(media_url):
             continue
         canonical = _media_url_key(media_url)
         if canonical in seen:
@@ -2774,8 +2928,9 @@ def _threads_media_items(url: str, page_html: str) -> list[dict]:
         })
         if len(items) >= MAX_GALLERY_ITEMS:
             break
-    return _normalise_media_items(items) or _normalise_media_items(_threads_open_graph_items(page_html))
-
+    # An exact post was found. Do not substitute page-level OG metadata when
+    # one or more individual slide URLs are missing.
+    return _normalise_media_items(items)
 
 def _threads_photo_items(url: str, page_html: str) -> list[dict]:
     """Backward-compatible photo-only view of the Threads media parser."""
@@ -2828,7 +2983,7 @@ def _safe_threads_stream(client: httpx.Client, url: str, *, media: bool = False)
     raise RuntimeError("Terlalu banyak pengalihan dari sumber Threads.")
 
 
-def _fetch_threads_page(url: str) -> str:
+def _fetch_threads_page_with_url(url: str) -> tuple[str, str]:
     headers = {
         "User-Agent": THREADS_CRAWLER_UA,
         "Accept": "text/html,application/xhtml+xml",
@@ -2845,6 +3000,7 @@ def _fetch_threads_page(url: str) -> str:
                 raise RuntimeError("Threads membatasi permintaan sementara. Coba lagi nanti.")
             if not response.is_success:
                 raise RuntimeError(f"Halaman Threads gagal diakses (HTTP {response.status_code}).")
+            final_url = str(response.url)
             chunks: list[bytes] = []
             total = 0
             for chunk in response.iter_bytes():
@@ -2852,13 +3008,17 @@ def _fetch_threads_page(url: str) -> str:
                 if total > THREADS_MAX_PAGE_BYTES:
                     raise RuntimeError("Halaman Threads terlalu besar untuk diproses.")
                 chunks.append(chunk)
-    return b"".join(chunks).decode("utf-8", errors="replace")
+    return b"".join(chunks).decode("utf-8", errors="replace"), final_url
 
+
+def _fetch_threads_page(url: str) -> str:
+    """Compatibility wrapper returning only the HTML body."""
+    return _fetch_threads_page_with_url(url)[0]
 
 def _threads_list_media(url: str) -> list[dict]:
     try:
-        page_html = _fetch_threads_page(url)
-        items = _threads_media_items(url, page_html)
+        page_html, final_url = _fetch_threads_page_with_url(url)
+        items = _threads_media_items(url, page_html, final_url=final_url)
         if not items:
             print("[threads-gallery] no public photo/video data matched the requested post")
         return items
@@ -3095,7 +3255,32 @@ def _download_meta_media_items(url: str, platform: str, items: list[dict], indic
                 prefix = {"video": "video", "audio": "audio", "photo": "foto"}.get(media_type, "foto")
                 extension = str(item.get("extension") or {"video": "mp4", "audio": "m4a", "photo": "jpg"}.get(media_type, "jpg")).lower().lstrip(".")
                 path = job_dir / f"{prefix}-{position:03d}.{extension}"
+                source: Path | None = None
                 try:
+                    if item.get("downloadMethod") == "yt-dlp":
+                        download_url = item.get("downloadUrl")
+                        normalised_download_url, item_platform = _normalise_and_validate(str(download_url or ""))
+                        if item_platform != platform:
+                            raise RuntimeError("Item playlist tidak cocok dengan platform asal.")
+                        if media_type == "video":
+                            source, filename, _ = _download_media(normalised_download_url, "video", "max", output_format="original")
+                        elif media_type == "audio":
+                            source, filename, _ = _download_media(normalised_download_url, "audio", "best", output_format="original", audio_quality="best")
+                        else:
+                            raise RuntimeError("Jenis media yt-dlp tidak didukung.")
+                        source_ext = Path(filename or source.name).suffix.lower() or path.suffix
+                        target = job_dir / f"{prefix}-{position:03d}{source_ext}"
+                        size = source.stat().st_size
+                        limit = MAX_GALLERY_VIDEO_BYTES if media_type == "video" else MAX_GALLERY_FILE_BYTES
+                        if size <= 0 or size > limit or total_bytes + size > MAX_GALLERY_TOTAL_BYTES:
+                            raise RuntimeError("Ukuran media berada di luar batas unduhan Petik.")
+                        shutil.copy2(source, target)
+                        downloaded.append(target)
+                        total_bytes += size
+                        source.unlink(missing_ok=True)
+                        if source.parent != job_dir:
+                            shutil.rmtree(source.parent, ignore_errors=True)
+                        continue
                     is_safe = _safe_threads_media_url(media_url) if platform == "threads" else _safe_social_media_url(media_url)
                     if not is_safe:
                         raise RuntimeError("Alamat CDN media tidak lolos pemeriksaan keamanan.")
@@ -3139,6 +3324,10 @@ def _download_meta_media_items(url: str, platform: str, items: list[dict], indic
                     downloaded.append(path)
                 except Exception as exc:
                     path.unlink(missing_ok=True)
+                    if source is not None:
+                        source.unlink(missing_ok=True)
+                        if source.parent != job_dir:
+                            shutil.rmtree(source.parent, ignore_errors=True)
                     failures.append({
                         "id": item.get("id"), "type": media_type,
                         "message": str(exc)[:180] or "Media gagal diunduh.",
@@ -3160,8 +3349,13 @@ def _download_threads_gallery_files(url: str, indices: list[int]) -> tuple[Path,
     return _download_meta_media_items(url, "threads", items, indices)
 
 
-def _ytdlp_gallery_video_items(info: dict | None, source_index_offset: int = 0) -> list[dict]:
-    """Expose ordered yt-dlp carousel/playlist entries as gallery video items."""
+def _ytdlp_gallery_media_items(info: dict | None, platform: str, source_index_offset: int = 0) -> list[dict]:
+    """Expose ordered yt-dlp playlist entries as downloadable media items.
+
+    The page URL is retained separately from the progressive preview URL. Downloads
+    are re-extracted through yt-dlp so video-only and audio-only DASH streams are
+    merged correctly instead of saving a silent video track.
+    """
     if not isinstance(info, dict):
         return []
     entries = info.get("_petik_entries")
@@ -3172,43 +3366,156 @@ def _ytdlp_gallery_video_items(info: dict | None, source_index_offset: int = 0) 
         source_index = source_index_offset + entry_number
         if not isinstance(entry, dict):
             continue
-        media_url = entry.get("url")
-        if not isinstance(media_url, str) or urlparse(media_url).scheme != "https":
+        download_url = entry.get("webpage_url") or entry.get("original_url")
+        if not isinstance(download_url, str):
+            # A CDN URL alone cannot guarantee that separate video/audio tracks
+            # will be merged, so it is intentionally not advertised as a gallery item.
             continue
-        ext = str(entry.get("ext") or _video_extension_from_url(media_url) or "mp4").lower().lstrip(".")
-        if f".{ext}" not in DIRECT_VIDEO_EXTENSIONS:
+        try:
+            normalised_download_url, entry_platform = _normalise_and_validate(download_url)
+        except Exception:
             continue
+        if entry_platform != platform:
+            continue
+
+        raw_url = entry.get("url") if isinstance(entry.get("url"), str) else ""
+        ext = str(entry.get("ext") or Path(urlparse(raw_url).path).suffix.lstrip(".") or "").lower().lstrip(".")
+        audio_exts = {item.lstrip(".") for item in AUDIO_EXTENSIONS}
+        video_exts = {item.lstrip(".") for item in DIRECT_VIDEO_EXTENSIONS}
+        vcodec, acodec = entry.get("vcodec"), entry.get("acodec")
+        audio_only = _is_none_codec(vcodec) and _codec_present(acodec)
+        if ext in audio_exts and ext not in video_exts:
+            audio_only = True
+        media_type = "audio" if audio_only else "video"
+
+        direct = None
+        if media_type == "video":
+            direct = _preview_url(entry, platform)
+            if not direct:
+                direct = _safe_preview_url(raw_url) if _is_direct_video_url(raw_url) else None
+        else:
+            direct = _direct_media_urls(entry, platform).get("audio")
+            if not direct and _audio_extension_from_url(raw_url):
+                direct = _safe_preview_url(raw_url)
+        if not direct:
+            continue
+
+        extension = (
+            (_video_extension_from_url(direct) or f".{ext or 'mp4'}").lstrip(".")
+            if media_type == "video" else
+            (_audio_extension_from_url(direct) or f".{ext or 'm4a'}").lstrip(".")
+        )
         thumbnail = entry.get("thumbnail")
-        if not isinstance(thumbnail, str) or urlparse(thumbnail).scheme != "https":
+        if not isinstance(thumbnail, str) or not _safe_preview_url(thumbnail):
             thumbnail = None
+        count = sum(1 for item in items if item["type"] == media_type) + 1
+        prefix = "video" if media_type == "video" else "audio"
         items.append({
-            "id": len(items) + 1, "sourceIndex": source_index, "type": "video", "kind": "video",
-            "url": media_url, "directUrl": media_url, "thumbnail": thumbnail,
-            "extension": ext, "filename": f"video-{len(items) + 1:03d}.{ext}",
-            "label": f"Video {len(items) + 1}", "duration": entry.get("duration"),
+            "id": len(items) + 1, "sourceIndex": source_index,
+            "type": media_type, "kind": media_type,
+            "url": direct, "directUrl": direct, "downloadUrl": normalised_download_url,
+            "downloadMethod": "yt-dlp", "thumbnail": thumbnail,
+            "extension": extension, "filename": f"{prefix}-{count:03d}.{extension}",
+            "label": f"{prefix.title()} {count}", "duration": entry.get("duration"),
         })
     return items
 
 
-def _ytdlp_primary_video_item(info: dict | None, source_index: int = 999) -> dict | None:
-    """Return one progressive video attachment when a post also has photos."""
+def _ytdlp_gallery_video_items(info: dict | None, source_index_offset: int = 0, platform: str = "youtube") -> list[dict]:
+    """Backward-compatible alias for playlist video entries."""
+    return [item for item in _ytdlp_gallery_media_items(info, platform, source_index_offset) if item.get("type") == "video"]
+
+
+def _download_ytdlp_gallery_items(url: str, platform: str, items: list[dict], indices: list[int], payload: dict | None = None) -> tuple[Path, list[Path], list[dict]]:
+    """Download each selected playlist item through yt-dlp (video + audio merge)."""
+    if not indices or len(indices) > MAX_GALLERY_ITEMS:
+        raise ValueError(f"Pilih 1 sampai {MAX_GALLERY_ITEMS} media.")
+    by_id = {int(item.get("id")): item for item in items if isinstance(item, dict) and item.get("id") is not None}
+    if any(item_id not in by_id for item_id in indices):
+        raise RuntimeError("Pilihan media tidak cocok dengan daftar sumber. Ambil ulang tautannya.")
+    job_dir = Path(tempfile.mkdtemp(prefix=f"{platform}-ytdlp-gallery-", dir=TEMP_ROOT))
+    downloaded: list[Path] = []
+    failures: list[dict] = []
+    total_bytes = 0
+    for position, media_id in enumerate(indices, 1):
+        item = by_id[media_id]
+        media_type = item.get("type") or "video"
+        download_url = item.get("downloadUrl")
+        source: Path | None = None
+        try:
+            if not isinstance(download_url, str):
+                raise RuntimeError("Alamat sumber item tidak tersedia.")
+            normalised_download_url, item_platform = _normalise_and_validate(download_url)
+            if item_platform != platform:
+                raise RuntimeError("Item playlist tidak cocok dengan platform asal.")
+            if media_type == "audio":
+                source, filename, _ = _download_media(
+                    normalised_download_url, "audio", "best", output_format="original", audio_quality="best",
+                )
+            elif media_type == "video":
+                source, filename, _ = _download_media(
+                    normalised_download_url, "video", "max", output_format="original", audio_quality="best",
+                )
+            else:
+                raise RuntimeError("Jenis media playlist tidak didukung.")
+            suffix = Path(filename or source.name).suffix.lower() or (".mp4" if media_type == "video" else ".m4a")
+            limit = MAX_GALLERY_VIDEO_BYTES if media_type == "video" else MAX_GALLERY_FILE_BYTES
+            size = source.stat().st_size
+            if size <= 0 or size > limit:
+                raise RuntimeError("Ukuran media berada di luar batas unduhan Petik.")
+            if total_bytes + size > MAX_GALLERY_TOTAL_BYTES:
+                raise RuntimeError("Total media melebihi batas ukuran unduhan galeri.")
+            target = job_dir / f"{'video' if media_type == 'video' else 'audio'}-{position:03d}{suffix}"
+            shutil.copy2(source, target)
+            downloaded.append(target)
+            total_bytes += size
+            # _download_media owns a per-item temporary directory.
+            source.unlink(missing_ok=True)
+            if source.parent != job_dir:
+                shutil.rmtree(source.parent, ignore_errors=True)
+        except Exception as exc:
+            if source is not None:
+                source.unlink(missing_ok=True)
+                if source.parent != job_dir:
+                    shutil.rmtree(source.parent, ignore_errors=True)
+            failures.append({"id": media_id, "type": media_type, "message": str(exc)[:180] or "Media gagal diunduh."})
+    if not downloaded:
+        shutil.rmtree(job_dir, ignore_errors=True)
+        detail = failures[0].get("message") if failures else "Tidak ada media yang berhasil diunduh."
+        raise RuntimeError(f"Tidak ada media playlist yang berhasil diunduh. {detail}")
+    return job_dir, downloaded, failures
+
+
+def _ytdlp_primary_video_item(info: dict | None, source_index: int = 999, platform: str = "instagram", page_url: str | None = None) -> dict | None:
+    """Return one video attachment beside photos, preferring page re-extraction for audio muxing."""
     if not isinstance(info, dict):
         return None
-    direct = _direct_media_urls(info, str(info.get("extractor_key") or "").lower()).get("video")
+    direct = _direct_media_urls(info, str(info.get("extractor_key") or platform).lower()).get("video")
     if not direct:
-        direct = _preview_url(info, str(info.get("extractor_key") or "").lower())
+        direct = _preview_url(info, str(info.get("extractor_key") or platform).lower())
     if not isinstance(direct, str) or urlparse(direct).scheme != "https":
         return None
+    download_page = page_url or info.get("webpage_url") or info.get("original_url")
+    normalised_page = None
+    try:
+        normalised_page, page_platform = _normalise_and_validate(str(download_page or ""))
+        if page_platform != platform:
+            normalised_page = None
+    except Exception:
+        normalised_page = None
     ext = _video_extension_from_url(direct) or ".mp4"
     thumbnail = info.get("thumbnail")
     if not isinstance(thumbnail, str) or urlparse(thumbnail).scheme != "https":
         thumbnail = None
-    return {
+    item = {
         "id": 1, "sourceIndex": source_index, "type": "video", "kind": "video",
         "url": direct, "directUrl": direct, "thumbnail": thumbnail,
         "extension": ext.lstrip("."), "filename": f"video-001{ext}", "label": "Video 1",
         "duration": info.get("duration"),
     }
+    if normalised_page:
+        item.update({"downloadUrl": normalised_page, "downloadMethod": "yt-dlp"})
+    return item
 
 
 def _gallery_media_for_post(url: str, platform: str, info: dict | None) -> list[dict]:
@@ -3232,15 +3539,18 @@ def _gallery_media_for_post(url: str, platform: str, info: dict | None) -> list[
                 items.append(item)
     elif platform in GALLERY_PLATFORMS:
         items.extend(_gallery_list_media(url, platform))
-    # Only expose a selectable gallery on platforms whose download endpoint can
-    # map and fetch those attachments. Other platforms retain single video/audio flow.
-    if platform in GALLERY_PLATFORMS and not any(item.get("type") == "video" for item in items):
+    # Add playlist items only when the platform extractor returned a validated
+    # page URL for each entry. yt-dlp then merges separate audio/video streams.
+    if platform not in GALLERY_PLATFORMS and not any(item.get("type") in {"video", "audio"} for item in items):
         source_offset = max((int(item.get("sourceIndex") or item.get("id") or 0) for item in items), default=0)
-        items.extend(_ytdlp_gallery_video_items(info, source_offset))
-    if platform in GALLERY_PLATFORMS and any(item.get("type") == "photo" for item in items) and not any(item.get("type") == "video" for item in items):
-        primary_video = _ytdlp_primary_video_item(info, max((int(item.get("sourceIndex") or item.get("id") or 0) for item in items), default=0) + 1)
-        if primary_video:
-            items.append(primary_video)
+        items.extend(_ytdlp_gallery_media_items(info, platform, source_offset))
+    elif platform in {"instagram", "facebook"} and any(item.get("type") == "photo" for item in items) and not any(item.get("type") == "video" for item in items):
+        source_offset = max((int(item.get("sourceIndex") or item.get("id") or 0) for item in items), default=0)
+        items.extend(_ytdlp_gallery_media_items(info, platform, source_offset))
+        if not any(item.get("type") == "video" for item in items):
+            primary_video = _ytdlp_primary_video_item(info, source_offset + 1, platform, url)
+            if primary_video:
+                items.append(primary_video)
     return _normalise_media_items(items)
 
 
@@ -3260,10 +3570,30 @@ def _inspect_payload(url: str, platform: str) -> dict:
         raise RuntimeError("Tidak ada media yang bisa diambil dari tautan ini.")
 
     videos, audios = _available_options(info, platform) if info else ([], [])
-    title = str((info or {}).get("title") or (f"Media · {platform.title()}" if media_items else "Media"))[:300]
     video_count = sum(1 for item in media_items if item.get("type") == "video")
     photo_count = sum(1 for item in media_items if item.get("type") == "photo")
     audio_count = sum(1 for item in media_items if item.get("type") == "audio")
+    # A post is either one standalone media item, or one multi-item carousel.
+    # Embedded audio belongs to its video and is never exposed as a second Save Audio action.
+    if len(media_items) > 1:
+        videos, audios = [], []
+    elif len(media_items) == 1:
+        item_type = media_items[0].get("type")
+        if item_type == "photo":
+            videos, audios = [], []
+        elif item_type == "video":
+            audios = []
+        elif item_type == "audio":
+            videos = []
+    elif info:
+        # A single video commonly exposes a separate audio-only format internally.
+        # That format is the video's sound track, not a separate post attachment.
+        direct_audio = _direct_media_urls(info, platform).get("audio")
+        if videos or _preview_url(info, platform):
+            audios = []
+        elif audios and direct_audio:
+            videos = []
+    title = str((info or {}).get("title") or (f"Media · {platform.title()}" if media_items else "Media"))[:300]
     return {
         "success": True,
         "status": "ready",
@@ -3691,7 +4021,7 @@ def server_info(request: Request):
     if SERVICE_ROLE != "social":
         features.append("youtube-po-token-provider")
     if SERVICE_ROLE != "youtube":
-        features += ["mixed-media-gallery", "multi-media-selection", "mixed-media-zip-download", "threads-public-photo-video-gallery", "multi-format-per-media-type"]
+        features += ["mixed-media-gallery", "single-media-actions", "multi-media-selection", "mixed-media-zip-download", "threads-public-photo-video-gallery", "audio-video-mux-preservation", "multi-format-per-media-type"]
     features.append("temporary-tunnel")
     return {
         "cobalt": {
@@ -3910,7 +4240,7 @@ def health():
         "galleryDlAvailable": bool(_gallery_command()),
         "galleryDlVersion": _gallery_version(),
         "galleryPlatforms": sorted(GALLERY_PLATFORMS | {"threads"}),
-        "threadsMediaResolver": "public-page-json-data-sjs-open-graph-photo-video",
+        "threadsMediaResolver": "public-page-json-exact-shortcode-final-redirect-mixed-carousel",
         "threadsPhotoResolver": "public-page-json",
         "instagramMediaResolver": "gallery-dl+logged-out-graphql+page-json-photo-video",
         "instagramPhotoResolver": "gallery-dl+logged-out-graphql+page-json",
@@ -4039,7 +4369,7 @@ def youtube_network_diagnostics(request: Request):
         try:
             req = urllib.request.Request(
                 target,
-                headers={"User-Agent": "Mozilla/5.0 Petik-Network-Diagnostic/1.22.0", "Accept": "*/*"},
+                headers={"User-Agent": "Mozilla/5.0 Petik-Network-Diagnostic/1.24.0", "Accept": "*/*"},
                 method="GET",
             )
             with urllib.request.urlopen(req, timeout=8) as response:
@@ -4106,7 +4436,7 @@ def download_gallery(payload: dict, request: Request):
         if error:
             return error
         url, platform = normalised
-        if platform not in GALLERY_PLATFORMS and platform != "threads":
+        if platform not in ALL_SERVICES:
             return _error("error.api.gallery.unsupported", "Platform ini belum memiliki extractor galeri campuran Petik.", 400, platform)
         raw_indices = payload.get("indices")
         if not isinstance(raw_indices, list) or not raw_indices or len(raw_indices) > MAX_GALLERY_ITEMS:
@@ -4118,25 +4448,23 @@ def download_gallery(payload: dict, request: Request):
             items = _threads_list_media(url)
             if not items:
                 raise RuntimeError("Media Threads tidak lagi tersedia secara publik. Ambil ulang tautannya.")
-            job_dir, files, failures = _download_meta_media_items(url, platform, items, raw_indices)
+            job_dir, files, failures = _download_meta_media_items(url, platform, items, raw_indices, settings=payload)
         elif platform in {"instagram", "facebook"}:
-            if platform == "instagram":
-                items = _instagram_public_media(url)
-                if not items:
-                    items = _gallery_list_media(url, platform)
-            else:
-                items = _gallery_list_media(url, platform)
-                if not items:
-                    items = _normalise_media_items(_facebook_public_gallery(url))
-            if not items:
-                raise RuntimeError("Extractor tidak menemukan item foto/video publik pada postingan ini.")
             try:
-                job_dir, files, failures = _download_social_gallery_items(url, platform, items, raw_indices)
+                info = _extract_info(url)
+            except Exception:
+                info = None
+            items = _gallery_media_for_post(url, platform, info)
+            if not items:
+                raise RuntimeError("Extractor tidak menemukan item foto/video/audio publik pada postingan ini.")
+            try:
+                job_dir, files, failures = _download_social_gallery_items(url, platform, items, raw_indices, settings=payload)
             except Exception as direct_error:
-                # Never use a UI index as a gallery-dl index without matching URLs.
-                source_indices = _gallery_dl_indices_for_items(
-                    url, platform, [item for item in items if int(item.get("id") or 0) in set(raw_indices)]
-                )
+                # Only gallery-dl items can be mapped by sourceIndex; never pass UI IDs blindly.
+                selected_items = [item for item in items if int(item.get("id") or 0) in set(raw_indices)]
+                if any(item.get("downloadMethod") == "yt-dlp" for item in selected_items):
+                    raise direct_error
+                source_indices = _gallery_dl_indices_for_items(url, platform, selected_items)
                 try:
                     job_dir, files = _download_gallery_files(url, source_indices)
                     failures = _gallery_download_failures(items, raw_indices, source_indices, files)
@@ -4144,13 +4472,19 @@ def download_gallery(payload: dict, request: Request):
                     raise RuntimeError(
                         f"Unduhan media langsung gagal ({str(direct_error)[:140]}). Fallback gallery-dl juga gagal ({str(fallback_error)[:140]})."
                     ) from fallback_error
-        else:
+        elif platform in GALLERY_PLATFORMS:
             items = _gallery_list_media(url, platform)
             if not items:
                 raise RuntimeError("Extractor tidak menemukan daftar media publik untuk tautan ini.")
             source_indices = _gallery_source_indices(items, raw_indices)
             job_dir, files = _download_gallery_files(url, source_indices)
             failures = _gallery_download_failures(items, raw_indices, source_indices, files)
+        else:
+            info = _extract_info(url)
+            items = _ytdlp_gallery_media_items(info, platform)
+            if not items:
+                raise RuntimeError("Extractor tidak menemukan daftar media publik yang dapat diunduh satu per satu.")
+            job_dir, files, failures = _download_ytdlp_gallery_items(url, platform, items, raw_indices, payload)
 
         # Apply format/resolution/bitrate settings exactly once per selected file.
         files, setting_failures = _apply_gallery_settings(files, payload)
