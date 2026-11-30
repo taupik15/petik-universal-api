@@ -61,11 +61,14 @@ def test_health_endpoint_and_version():
     response = client.get("/health")
     assert response.status_code == 200
     assert response.json()["status"] == "healthy"
-    assert response.json()["version"] == "1.21.1"
+    assert response.json()["version"] == "1.22.0"
     assert "javascriptRuntime" in response.json()
     assert response.json()["youtubePoTokenProvider"] == "bgutil-http"
     assert isinstance(response.json()["youtubePoTokenProviderReady"], bool)
     assert response.json()["mixedMediaAvailable"] is True
+    assert isinstance(response.json()["ffmpegAvailable"], bool)
+    assert response.json()["mediaOutputOptions"]["default"]["photoResolution"] == "max"
+    assert "flac" in response.json()["mediaOutputOptions"]["audioFormats"]
     assert response.json()["maxGalleryVideoMB"] >= 1
     policy = response.json()["youtubeRequestPolicy"]
     assert policy["retries"] == 0
@@ -220,7 +223,7 @@ def test_cobalt_compatible_tunnel_and_file_download(monkeypatch, tmp_path):
     media = tmp_path / "demo.mp4"
     media.write_bytes(b"fake-video-data")
 
-    def fake_download(url, mode, quality):
+    def fake_download(url, mode, quality, **_kwargs):
         assert mode == "video"
         assert quality == "720"
         return media, "demo.mp4", {"title": "Demo", "id": "demo"}
@@ -243,7 +246,7 @@ def test_native_download_uses_selected_quality(monkeypatch, tmp_path):
     media.write_bytes(b"native-video")
     calls = []
 
-    def fake_download(url, mode, quality):
+    def fake_download(url, mode, quality, **_kwargs):
         calls.append((mode, quality))
         return media, "video.mp4", {"title": "Video"}
 
@@ -262,14 +265,14 @@ def test_soundcloud_auto_mode_is_mp3(monkeypatch, tmp_path):
     media.write_bytes(b"fake-mp3-data")
     calls = []
 
-    def fake_download(url, mode, quality):
+    def fake_download(url, mode, quality, **_kwargs):
         calls.append((mode, quality))
         return media, "track.mp3", {"title": "Track", "id": "track"}
 
     monkeypatch.setattr(api, "_download_media", fake_download)
     response = client.post("/", json={"url": "https://soundcloud.com/artist/track", "downloadMode": "auto"})
     assert response.status_code == 200
-    assert calls == [("audio", "720")]
+    assert calls == [("audio", "max")]
     assert response.json()["filename"].endswith(".mp3")
 
 
@@ -279,7 +282,7 @@ def test_telegram_and_threads_reach_extractor(monkeypatch, tmp_path):
     media.write_bytes(b"video")
     called = []
 
-    def fake_download(url, mode, quality):
+    def fake_download(url, mode, quality, **_kwargs):
         called.append(url)
         return media, "public.mp4", {"title": "Public", "id": "public"}
 
@@ -294,7 +297,7 @@ def test_telegram_and_threads_reach_extractor(monkeypatch, tmp_path):
     assert len(called) == 2
 
 
-def test_download_options_create_mp3_with_ffmpeg(monkeypatch, tmp_path):
+def test_download_options_preserve_original_audio_by_default(monkeypatch, tmp_path):
     captured = {}
 
     class FakeYDL:
@@ -313,9 +316,7 @@ def test_download_options_create_mp3_with_ffmpeg(monkeypatch, tmp_path):
     assert path.suffix == ".mp3"
     assert filename == "Track.mp3"
     assert captured["format"] == "bestaudio/best"
-    assert captured["postprocessors"][0]["key"] == "FFmpegExtractAudio"
-    assert captured["postprocessors"][0]["preferredcodec"] == "mp3"
-    assert captured["postprocessors"][0]["preferredquality"] == "0"
+    assert captured["postprocessors"] == []
     assert callable(captured["match_filter"])
     assert captured["match_filter"]({"duration": api.MAX_DURATION_SECONDS + 1}, incomplete=False)
     assert captured["match_filter"]({"duration": 10}, incomplete=False) is None
@@ -335,6 +336,7 @@ def test_download_options_respect_quality_limit(monkeypatch, tmp_path):
 
     monkeypatch.setattr(api, "TEMP_ROOT", tmp_path)
     monkeypatch.setattr(api, "YoutubeDL", FakeYDL)
+    monkeypatch.setattr(api, "_transcode_media_file", lambda path, *_args, **_kwargs: path)
     path, filename, _info = api._download_media("https://vimeo.com/123456", "video", "720")
     assert path.suffix == ".mp4"
     assert filename == "Video.mp4"
@@ -734,7 +736,7 @@ def test_threads_inspect_returns_photo_items_without_ytdlp(monkeypatch):
     assert body["service"] == "threads"
     assert len(body["photoItems"]) == 2
     assert [item["type"] for item in body["mediaItems"]] == ["photo", "video", "photo"]
-    assert body["mediaCounts"] == {"total": 3, "photos": 2, "videos": 1}
+    assert body["mediaCounts"] == {"total": 3, "photos": 2, "videos": 1, "audios": 0}
     assert body["galleryAvailable"] is True
 
 
@@ -744,7 +746,7 @@ def test_threads_gallery_download_routes_to_public_page_resolver(monkeypatch, tm
         {"id": 1, "sourceIndex": 1, "type": "photo", "url": "https://scontent.cdninstagram.com/a.jpg", "extension": "jpg"},
         {"id": 2, "sourceIndex": 2, "type": "video", "url": "https://video.cdninstagram.com/b.mp4", "extension": "mp4"},
     ]
-    def fake_download(_url, platform, items, indices):
+    def fake_download(_url, platform, items, indices, **_kwargs):
         assert platform == "threads"
         assert [item["type"] for item in items] == ["photo", "video"]
         assert indices == [1, 2]
@@ -834,7 +836,7 @@ def test_instagram_public_fallback_uses_anonymous_graphql_session(monkeypatch):
 
 def test_health_reports_gallery_and_public_fallback_capabilities():
     body = client.get("/health").json()
-    assert body["version"] == "1.21.1"
+    assert body["version"] == "1.22.0"
     assert body["youtubeClientFallbacks"] in (
         ["tv_samsung", "visionos", "web", "web_embedded"],
         ["tv_samsung", "visionos", "web", "mweb", "web_embedded"],
@@ -924,7 +926,7 @@ def test_gallery_endpoint_reports_partial_media_failures(monkeypatch, tmp_path):
         {"id": 1, "sourceIndex": 1, "type": "photo", "url": "https://scontent.cdninstagram.com/one.jpg"},
         {"id": 2, "sourceIndex": 2, "type": "video", "url": "https://video.cdninstagram.com/two.mp4"},
     ]
-    def fake_download(_url, _platform, _items, _indices):
+    def fake_download(_url, _platform, _items, _indices, **_kwargs):
         folder = tmp_path / "partial-endpoint"
         folder.mkdir()
         file_path = folder / "foto-001.jpg"
@@ -933,13 +935,20 @@ def test_gallery_endpoint_reports_partial_media_failures(monkeypatch, tmp_path):
     monkeypatch.setattr(api, "_instagram_public_media", lambda _url: manifest)
     monkeypatch.setattr(api, "_download_social_gallery_items", fake_download)
     monkeypatch.setattr(api, "_store_file", lambda *_args: "partial-token")
+    transcode_calls = []
+    def fake_transcode(path, media_type, settings, max_bytes=None):
+        transcode_calls.append((media_type, settings["photoFormat"], settings["photoResolution"]))
+        return path
+    monkeypatch.setattr(api, "_transcode_media_file", fake_transcode)
     response = client.post("/api/gallery/download", json={
-        "url": "https://www.instagram.com/p/ABC123/", "indices": [1, 2], "zip": False
+        "url": "https://www.instagram.com/p/ABC123/", "indices": [1, 2], "zip": False,
+        "photoFormat": "webp", "photoResolution": "1080",
     })
     assert response.status_code == 200
     body = response.json()
     assert body["count"] == 1 and body["failedCount"] == 1
     assert body["failures"][0]["id"] == 2
+    assert transcode_calls == [("photo", "webp", "1080")]
 
 
 def test_threads_stream_rejects_unsafe_initial_host_before_network_request():
@@ -1218,7 +1227,7 @@ def test_instagram_gallery_download_routes_through_public_cdn_items(monkeypatch,
     no_rate_limit(monkeypatch)
     monkeypatch.setattr(api, "TEMP_ROOT", tmp_path)
     calls = []
-    def fake_download(url, platform, items, indices):
+    def fake_download(url, platform, items, indices, **_kwargs):
         calls.append((url, platform, [item["id"] for item in items], indices))
         folder = tmp_path / "instagram-download"
         folder.mkdir(exist_ok=True)
@@ -1549,7 +1558,7 @@ def test_bgutil_provider_status_rejects_version_mismatch(monkeypatch):
 
 def test_health_exposes_v111_youtube_diagnostics_without_sensitive_fields():
     payload = client.get("/health").json()
-    assert payload["version"] == "1.21.1"
+    assert payload["version"] == "1.22.0"
     assert "youtubePoTokenTelemetryAvailable" in payload
     assert payload["youtubeForceIPv4"] is True
     assert payload["youtubeWpc"]["runtimeEnabled"] is False
@@ -2148,7 +2157,7 @@ def test_youtube_download_route_preserves_upstream_429_and_retry_after(monkeypat
     monkeypatch.setattr(api, "YOUTUBE_RATE_LIMIT_COOLDOWN_SECONDS", 240)
     monkeypatch.setattr(
         api, "_download_media",
-        lambda *_args: (_ for _ in ()).throw(RuntimeError("YouTube HTTP Error 429: Too Many Requests")),
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("YouTube HTTP Error 429: Too Many Requests")),
     )
     response = client.post(
         "/api/download", json={"url": "https://youtu.be/down429test", "mode": "video"},
@@ -2401,6 +2410,7 @@ def test_youtube_download_reuses_inspected_info_without_reextracting(monkeypatch
             return self._write({"title": "t"})
 
     monkeypatch.setattr(api, "YoutubeDL", FakeYDL)
+    monkeypatch.setattr(api, "_transcode_media_file", lambda path, *_args, **_kwargs: path)
     monkeypatch.setattr(api, "TEMP_ROOT", tmp_path)
     url = "https://www.youtube.com/watch?v=abcdefghijk"
     info = {"title": "t", "_petik_youtube_client": "mweb", "formats": []}
@@ -2589,3 +2599,182 @@ def test_health_exposes_boot_id_without_token_value(monkeypatch):
     body = client.get("/health").json()
     assert body["bootId"] == api.BOOT_ID and body["restartTokenConfigured"] is True
     assert "rahasia" not in json.dumps(body)
+
+
+# Petik 1.22.0 format/quality controls and Threads resolver regressions.
+def test_gallery_settings_default_to_original_quality():
+    assert api._gallery_settings({}) == {
+        "photoFormat": "original", "photoResolution": "max", "videoFormat": "original",
+        "videoQuality": "max", "audioFormat": "original", "audioQuality": "best",
+    }
+
+
+def test_gallery_settings_reject_unsupported_values():
+    values = api._gallery_settings({
+        "photoFormat": "bmp", "photoResolution": "4k", "videoFormat": "avi",
+        "videoQuality": "2160", "audioFormat": "aac", "audioQuality": "999",
+    })
+    assert values == {
+        "photoFormat": "original", "photoResolution": "max", "videoFormat": "original",
+        "videoQuality": "max", "audioFormat": "original", "audioQuality": "best",
+    }
+
+
+def test_gallery_dl_manifest_recognises_audio_items():
+    parsed = api._parse_gallery_media_urls("https://audio.example.org/tracks/song.m4a\nhttps://audio.example.org/tracks/song.mp3")
+    assert [item["type"] for item in parsed] == ["audio", "audio"]
+    assert [item["kind"] for item in parsed] == ["audio", "audio"]
+    assert parsed[0]["filename"].endswith(".m4a")
+
+
+def test_threads_t_short_link_shortcode_is_resolved():
+    assert api._threads_page_shortcode("https://www.threads.com/t/ABC123", "") == "ABC123"
+
+
+def test_threads_data_sjs_payload_extracts_best_photo_candidate():
+    import json
+    post = {
+        "code": "ABC123",
+        "image_versions2": {"candidates": [
+            {"url": "https://scontent.cdninstagram.com/photo-small.jpg", "width": 320, "height": 320},
+            {"url": "https://scontent.cdninstagram.com/photo-large.jpg", "width": 1080, "height": 1350},
+        ]},
+    }
+    html = f'<script data-sjs type="application/json">{json.dumps({"items": [post]})}</script>'
+    items = api._threads_media_items("https://www.threads.com/t/ABC123", html)
+    assert len(items) == 1
+    assert items[0]["url"].endswith("photo-large.jpg")
+
+
+def test_threads_open_graph_image_fallback():
+    html = '<meta content="https://scontent.cdninstagram.com/photo.jpg" property="og:image">'
+    items = api._threads_media_items("https://www.threads.com/t/ABC123", html)
+    assert len(items) == 1
+    assert items[0]["type"] == "photo"
+    assert items[0]["url"].endswith("photo.jpg")
+
+
+def test_threads_open_graph_video_fallback_does_not_select_poster_as_photo():
+    html = (
+        '<meta property="og:image" content="https://scontent.cdninstagram.com/poster.jpg">'
+        '<meta property="og:video" content="https://video.cdninstagram.com/video.mp4">'
+    )
+    items = api._threads_media_items("https://www.threads.com/t/ABC123", html)
+    assert len(items) == 1
+    assert items[0]["type"] == "video"
+    assert items[0]["thumbnail"].endswith("poster.jpg")
+
+
+def test_download_route_passes_audio_format_and_bitrate(monkeypatch, tmp_path):
+    no_rate_limit(monkeypatch)
+    media = tmp_path / "track.m4a"
+    media.write_bytes(b"audio-data")
+    calls = []
+
+    def fake_download(url, mode, quality, **kwargs):
+        calls.append((mode, quality, kwargs))
+        return media, "track.m4a", {"title": "Track"}
+
+    monkeypatch.setattr(api, "_download_media", fake_download)
+    response = client.post("/api/download", json={
+        "url": "https://soundcloud.com/artist/track", "mode": "audio", "quality": "best",
+        "format": "m4a", "audioQuality": "192",
+    })
+    assert response.status_code == 200
+    assert calls[0][0:2] == ("audio", "best")
+    assert calls[0][2] == {"output_format": "m4a", "audio_quality": "192"}
+
+
+def test_gallery_photo_conversion_uses_ffmpeg_when_available(tmp_path):
+    import shutil
+    import subprocess
+    if not shutil.which("ffmpeg"):
+        pytest.skip("FFmpeg is not installed in this test environment")
+    source = tmp_path / "tiny.ppm"
+    source.write_bytes(b"P6\n16 12\n255\n" + bytes([255, 0, 0]) * (16 * 12))
+    result = api._transcode_media_file(source, "photo", api._gallery_settings({"photoFormat": "webp", "photoResolution": "720"}))
+    assert result.suffix == ".webp"
+    assert result.exists() and result.stat().st_size > 0
+    assert not source.exists()
+
+
+def test_gallery_settings_keep_successful_items_when_one_conversion_fails(monkeypatch, tmp_path):
+    first = tmp_path / "first.jpg"
+    second = tmp_path / "second.jpg"
+    first.write_bytes(b"first")
+    second.write_bytes(b"second")
+    def fake_transcode(path, media_type, settings, max_bytes=None):
+        if path.name == "first.jpg":
+            raise RuntimeError("codec gagal")
+        return path
+    monkeypatch.setattr(api, "_transcode_media_file", fake_transcode)
+    files, failures = api._apply_gallery_settings([first, second], {"photoFormat": "webp"})
+    assert files == [second]
+    assert len(failures) == 1 and failures[0]["filename"] == "first.jpg"
+    assert not first.exists() and second.exists()
+
+
+def test_animated_gif_is_preserved_when_resolution_conversion_is_requested(tmp_path):
+    source = tmp_path / "animation.gif"
+    source.write_bytes(b"GIF89a")
+    with pytest.raises(RuntimeError, match="GIF animasi"):
+        api._transcode_media_file(source, "photo", api._gallery_settings({"photoResolution": "720"}))
+    assert source.exists()
+
+
+def test_gallery_audio_conversion_uses_ffmpeg_when_available(tmp_path):
+    import shutil
+    import subprocess
+    if not shutil.which("ffmpeg"):
+        pytest.skip("FFmpeg is not installed in this test environment")
+    source = tmp_path / "tone.wav"
+    subprocess.run([shutil.which("ffmpeg"), "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=0.2", str(source)], check=True, timeout=30)
+    result = api._transcode_media_file(source, "audio", api._gallery_settings({"audioFormat": "mp3", "audioQuality": "128"}))
+    assert result.suffix == ".mp3"
+    assert result.exists() and result.stat().st_size > 0
+    assert not source.exists()
+
+
+def test_single_audio_conversion_applies_selected_output_format(monkeypatch, tmp_path):
+    import shutil
+    import subprocess
+    if not shutil.which("ffmpeg"):
+        pytest.skip("FFmpeg is not installed in this test environment")
+    source = tmp_path / "source.wav"
+    subprocess.run([shutil.which("ffmpeg"), "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=0.2", str(source)], check=True, timeout=30)
+    monkeypatch.setattr(api, "TEMP_ROOT", tmp_path)
+
+    class FakeYDL:
+        def __init__(self, options): self.options = options
+        def __enter__(self): return self
+        def __exit__(self, *_args): return False
+        def extract_info(self, _url, download=True):
+            target = Path(self.options["outtmpl"].replace("%(id)s.%(ext)s", "track.wav"))
+            target.write_bytes(source.read_bytes())
+            return {"id": "track", "title": "Track", "duration": 1}
+
+    monkeypatch.setattr(api, "YoutubeDL", FakeYDL)
+    result, filename, _ = api._download_media(
+        "https://soundcloud.com/artist/track", "audio", "best", output_format="mp3", audio_quality="128"
+    )
+    assert result.suffix == ".mp3"
+    assert filename.endswith(".mp3")
+    assert result.exists() and result.stat().st_size > 0
+
+
+def test_video_resolution_conversion_does_not_upscale(tmp_path):
+    import shutil
+    import subprocess
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.skip("FFmpeg/FFprobe is not installed in this test environment")
+    source = tmp_path / "small.mp4"
+    subprocess.run([
+        shutil.which("ffmpeg"), "-hide_banner", "-loglevel", "error", "-y",
+        "-f", "lavfi", "-i", "color=c=red:s=160x90:d=0.3", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(source)
+    ], check=True, timeout=30)
+    output = api._transcode_media_file(source, "video", api._gallery_settings({"videoFormat": "mp4", "videoQuality": "1080"}))
+    probe = subprocess.run([
+        shutil.which("ffprobe"), "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0", str(output)
+    ], capture_output=True, text=True, check=True, timeout=30)
+    assert probe.stdout.strip() == "160,90"
+    assert output.exists() and output.stat().st_size > 0
