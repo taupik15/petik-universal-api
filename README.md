@@ -1,10 +1,18 @@
-# Petik Universal API v1.21.1
+# Petik Universal API v1.22.0
 
-> **v1.21.1:** mempertahankan pemisahan dua service melalui `PETIK_ROLE` dan perbaikan restart YouTube v1.21.0. URL unduhan file-token kini memakai hostname Render milik service yang membuat token, agar file yang tersimpan di memori service YouTube tidak diarahkan ke service Universal (atau sebaliknya). Rincian: `PETIK-v1.21.1-PERUBAHAN.md`.
+> **v1.22.0:** mempertahankan pemisahan dua service melalui `PETIK_ROLE`, menambahkan pengaturan format/kualitas foto, video, audio untuk unduhan tunggal dan multi, mengenali audio pada manifest galeri, serta memperkuat fallback Threads. Rincian: `PETIK-v1.22.0-PERUBAHAN.md`.
 
 > **Arsitektur:** `PETIK_ROLE=social` menangani semua platform selain YouTube; `PETIK_ROLE=youtube` khusus YouTube dengan WARP + BgUtils. Rincian pemisahan ada di `PETIK-v1.19-LANGKAH.md`; fitur restart server YouTube ada di `PETIK-v1.21-LANGKAH.md`.
 
-Petik adalah backend publik berbasis FastAPI, yt-dlp, gallery-dl, Deno/EJS, BgUtils PO Token Provider, HTTPX, curl-cffi, dan FFmpeg. v1.21.1 berfokus pada alamat file-token yang konsisten dengan service pembuatnya; fitur YouTube, dua role service, resolver sosial, dan galeri campuran foto + video tetap dipertahankan.
+Petik adalah backend publik berbasis FastAPI, yt-dlp, gallery-dl, Deno/EJS, BgUtils PO Token Provider, HTTPX, curl-cffi, dan FFmpeg. v1.22.0 menambahkan pengaturan format dan kualitas media lintas extractor yang menggunakan API Petik. Format asli/kualitas tertinggi menjadi default; konversi opsional menggunakan FFmpeg. YouTube, dua role service, resolver sosial, dan unduhan berbasis file-token tetap dipertahankan.
+
+## Deployment v1.22.0
+
+- Website v3.11.0 dipasang di repository `taupik15/petik` dari ZIP website yang menyertai rilis. Ekstrak dahulu; unggah isi folder ke root repository, bukan ZIP sebagai file.
+- Backend v1.22.0 dipasang di repository `taupik15/petik-universal-api`. Kedua service Render tetap menggunakan repository/branch backend yang sama.
+- Pertahankan `PETIK_ROLE=youtube` pada service YouTube dan `PETIK_ROLE=social` pada service Universal. Jangan membuat service baru atau mengganti URL API website.
+- Setelah satu commit backend, kedua service akan melakukan deploy dari repository yang sama. Verifikasi `/health` pada masing-masing URL: versi `1.22.0`, role `youtube` atau `social` sesuai service.
+- ZIP berisi source dan dokumentasi; tidak berisi token, cookie, atau nilai rahasia. Perubahan source tidak otomatis mengubah deployment live sebelum diunggah dan di-deploy dari GitHub/Render.
 
 ## Perubahan v1.15.0
 
@@ -41,13 +49,24 @@ Tes offline memeriksa konfigurasi retry khusus YouTube, memastikan retry platfor
 
 ---
 
+## v1.22.0 — format dan kualitas media
+
+- `POST /api/download` menerima `format` dan `audioQuality`: foto/audio/video pada jalur yang sesuai dapat dikonversi tanpa mengubah default sumber asli. Video dengan batas tinggi memakai MP4 agar kompatibel; FFmpeg tidak melakukan upscale.
+- `POST /api/gallery/download` menerima `photoFormat`, `photoResolution`, `videoFormat`, `videoQuality`, `audioFormat`, dan `audioQuality`. Pengaturan diterapkan terpisah menurut tipe berkas setelah item dipilih dan diunduh.
+- Nilai default: `photoFormat=original`, `photoResolution=max`, `videoFormat=original`, `videoQuality=max`, `audioFormat=original`, `audioQuality=best`.
+- Format foto: `original`, `jpg`, `png`, `webp`; ukuran maksimal sisi terpanjang: `max`, `1600`, `1080`, `720`. Video: `original` atau `mp4`, dengan batas tinggi `max`, `1080`, `720`, `480`. Audio: `original`, `mp3`, `m4a`, `wav`, `flac`; bitrate lossy `best`, `320`, `256`, `192`, `128` kbps. WAV/FLAC tidak menggunakan target bitrate lossy.
+- Audio kini dikenali pada manifest gallery-dl jika extractor mengembalikan URL dengan ekstensi audio yang dikenali. Sumber audio yang hanya muncul sebagai stream tunggal tetap memakai unduhan tunggal.
+- Threads menerima shortcode dari `/t/` dan `/@user/post/`, membaca blok `application/json` dan `data-sjs`, serta mencoba fallback Open Graph untuk satu foto atau satu video publik. Carousel masih bergantung pada data publik yang dikirim platform.
+- Jika satu konversi galeri gagal, item tersebut dilaporkan sebagai kegagalan dan item lain yang berhasil tetap bisa disimpan. GIF animasi dipertahankan apa adanya; Petik menolak konversi/resize GIF agar animasinya tidak hilang.
+- Jalur eksternal yang hanya menyediakan redirect/stream langsung (misalnya fallback Piped/Cobalt) tidak menjalankan konversi Petik; website tidak menampilkan kontrol yang tidak bisa diterapkan pada jalur tersebut.
+
 ## Fitur dan kontrak API
 
-- `POST /api/inspect`: membaca metadata video/audio dan galeri media campuran. Respons galeri baru memakai `mediaItems[]` dengan `id`, `type` (`photo` atau `video`), `url`, `directUrl`, `thumbnail`, `extension`, `filename`, `sourceIndex`, dan durasi video jika tersedia. Respons juga menyertakan `mediaCounts.total`, `mediaCounts.photos`, `mediaCounts.videos` serta `galleryLimit`.
+- `POST /api/inspect`: membaca metadata video/audio dan galeri media campuran. Respons galeri baru memakai `mediaItems[]` dengan `id`, `type` (`photo`, `video`, atau `audio`), `url`, `directUrl`, `thumbnail`, `extension`, `filename`, `sourceIndex`, dan durasi video jika tersedia. Respons juga menyertakan `mediaCounts.total`, `mediaCounts.photos`, `mediaCounts.videos`, `mediaCounts.audios` serta `galleryLimit`.
 - `photoItems[]` tetap disediakan sebagai alias kompatibilitas foto-only untuk frontend lama. ID di `mediaItems` adalah ID yang harus dipakai pada endpoint unduhan campuran.
 - `POST /api/gallery/download`: menerima `url`, array `indices` berisi ID dari `mediaItems`, dan `zip`. `zip: true` mengembalikan ZIP campuran `petik-media.zip`; `zip: false` mengembalikan daftar file untuk dikirim satu per satu. Respons berisi `count`, `failedCount`, dan `failures`; pada unduhan langsung Meta, satu item gagal tidak membatalkan item lain yang berhasil.
-- `POST /api/download`: alur unduh video/audio tunggal tetap memakai pemilih kualitas lama.
-- `GET /health`: menampilkan versi API, ketersediaan gallery-dl, resolver media campuran, status provider PO Token YouTube, kecocokan versi plugin/server, dan batas jumlah/ukuran media.
+- `POST /api/download`: menerima `format` dan `audioQuality` selain `mode` dan `quality`. Gunakan format `original` dan kualitas `max`/`best` untuk mempertahankan sumber terbaik; pilihan konversi diterapkan dengan FFmpeg.
+- `GET /health`: menampilkan versi API, ketersediaan FFmpeg/gallery-dl, daftar format dan batas kualitas output yang didukung, resolver media campuran, status provider PO Token YouTube, kecocokan versi plugin/server, dan batas jumlah/ukuran media.
 - `GET /` dan `POST /` tetap menyediakan kompatibilitas Cobalt yang sudah ada.
 
 Contoh ringkas respons galeri:
@@ -66,7 +85,7 @@ Contoh ringkas respons galeri:
 
 Contoh itu hanya menjelaskan bentuk respons; bukan URL media yang benar-benar diekstrak.
 
-## Deploy lewat Render
+## Catatan deploy historis (rilis v1.15)
 
 1. Buka repository GitHub `petik-universal-api`.
 2. Ekstrak ZIP backend v1.15.0, lalu unggah semua isinya langsung ke root repository (jangan unggah file ZIP sebagai satu file).

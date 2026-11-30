@@ -40,7 +40,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from yt_dlp import YoutubeDL
 
-APP_VERSION = "1.21.1"
+APP_VERSION = "1.22.0"
 MAX_GALLERY_ITEMS = max(1, min(30, int(os.getenv("MAX_GALLERY_ITEMS", "20"))))
 MAX_GALLERY_SOURCE_ITEMS = MAX_GALLERY_ITEMS * 2  # Mixed carousels can contain video entries between photos.
 MAX_GALLERY_FILE_BYTES = int(os.getenv("MAX_GALLERY_FILE_MB", "20")) * 1024 * 1024
@@ -54,6 +54,7 @@ INSTAGRAM_GRAPHQL_DOC_ID = "27130156389949648"  # Current public post query used
 THREADS_MAX_PAGE_BYTES = 3 * 1024 * 1024
 THREADS_CRAWLER_UA = "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)"
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif", ".heic"}
+AUDIO_EXTENSIONS = {".mp3", ".m4a", ".aac", ".wav", ".flac", ".ogg", ".opus", ".weba", ".wma"}
 MAX_FILE_BYTES = int(os.getenv("MAX_FILE_MB", "140")) * 1024 * 1024
 FILE_TTL_SECONDS = int(os.getenv("FILE_TTL_SECONDS", "1800"))
 MAX_DURATION_SECONDS = int(os.getenv("MAX_DURATION_SECONDS", "3600"))
@@ -715,7 +716,7 @@ def _bgutil_provider_status() -> dict:
         try:
             request = urllib.request.Request(
                 f"{base_url}/ping",
-                headers={"User-Agent": "Petik-Health/1.21.1"},
+                headers={"User-Agent": "Petik-Health/1.22.0"},
             )
             with urllib.request.urlopen(request, timeout=1.2) as response:
                 payload = json.loads(response.read(4096).decode("utf-8", errors="replace"))
@@ -728,7 +729,7 @@ def _bgutil_provider_status() -> dict:
         try:
             request = urllib.request.Request(
                 f"{telemetry_url}/stats",
-                headers={"User-Agent": "Petik-Health/1.21.1"},
+                headers={"User-Agent": "Petik-Health/1.22.0"},
             )
             with urllib.request.urlopen(request, timeout=0.8) as response:
                 candidate = json.loads(response.read(4096).decode("utf-8", errors="replace"))
@@ -1852,6 +1853,28 @@ def _video_extension_from_url(value: str) -> str | None:
     return None
 
 
+def _audio_extension_from_url(value: str) -> str | None:
+    try:
+        parsed = urlparse(value)
+        suffix = Path(unquote(parsed.path)).suffix.lower()
+        if suffix in AUDIO_EXTENSIONS:
+            return suffix
+        query = parse_qs(parsed.query, keep_blank_values=False)
+        for key in ("format", "fm", "ext", "extension", "mime", "mime_type", "content_type", "filename", "file", "name"):
+            for raw in query.get(key, []):
+                token = unquote(str(raw)).lower().strip().split(";", 1)[0]
+                if token.startswith("audio/"):
+                    token = token.split("/", 1)[1]
+                if token in {item.lstrip(".") for item in AUDIO_EXTENSIONS}:
+                    return f".{token}"
+                candidate = Path(token.split("?", 1)[0]).suffix.lower()
+                if candidate in AUDIO_EXTENSIONS:
+                    return candidate
+    except Exception:
+        return None
+    return None
+
+
 def _media_url_key(value: str) -> str:
     parsed = urlparse(value)
     return f"{(parsed.hostname or '').lower()}{unquote(parsed.path).lower()}"
@@ -1863,15 +1886,15 @@ def _normalise_media_items(items: list[dict]) -> list[dict]:
     for item in items:
         if not isinstance(item, dict) or not isinstance(item.get("url"), str):
             continue
-        item_type = item.get("type") or ("video" if item.get("kind") == "video" else "photo")
-        if item_type not in {"photo", "video"}:
+        item_type = item.get("type") or ("video" if item.get("kind") == "video" else "audio" if item.get("kind") == "audio" else "photo")
+        if item_type not in {"photo", "video", "audio"}:
             continue
         value = item["url"]
         if urlparse(value).scheme != "https" or not _safe_preview_url(value):
             continue
         key = _media_url_key(value)
         if key not in unique:
-            unique[key] = {**item, "type": item_type, "kind": "video" if item_type == "video" else "image"}
+            unique[key] = {**item, "type": item_type, "kind": "video" if item_type == "video" else "audio" if item_type == "audio" else "image"}
         else:
             old = unique[key]
             if not old.get("thumbnail") and item.get("thumbnail"):
@@ -1880,12 +1903,13 @@ def _normalise_media_items(items: list[dict]) -> list[dict]:
                 old["duration"] = item["duration"]
     ordered = sorted(unique.values(), key=lambda item: int(item.get("sourceIndex") or item.get("id") or 999999))
     result: list[dict] = []
-    counters = {"photo": 0, "video": 0}
+    counters = {"photo": 0, "video": 0, "audio": 0}
     for index, item in enumerate(ordered[:MAX_GALLERY_ITEMS], 1):
         item_type = item["type"]
         counters[item_type] += 1
-        prefix = "video" if item_type == "video" else "foto"
-        extension = str(item.get("extension") or ("mp4" if item_type == "video" else "jpg")).lstrip(".")
+        prefix = {"video": "video", "audio": "audio", "photo": "foto"}[item_type]
+        extension = str(item.get("extension") or {"video": "mp4", "audio": "m4a", "photo": "jpg"}[item_type]).lstrip(".")
+        item["kind"] = "video" if item_type == "video" else "audio" if item_type == "audio" else "image"
         item["id"] = index
         item["index"] = index
         item["extension"] = extension
@@ -1908,7 +1932,7 @@ def _media_photo_alias(items: list[dict]) -> list[dict]:
 
 
 def _parse_gallery_media_urls(output: str) -> list[dict]:
-    """Parse ordered gallery-dl URLs for supported image and video attachments."""
+    """Parse ordered gallery-dl URLs for supported image, video and audio attachments."""
     found: list[dict] = []
     seen: set[str] = set()
     source_index = 0
@@ -1925,24 +1949,27 @@ def _parse_gallery_media_urls(output: str) -> list[dict]:
                 continue
             image_ext = _image_extension_from_url(value)
             video_ext = _video_extension_from_url(value)
+            audio_ext = _audio_extension_from_url(value)
             if image_ext:
                 item_type, suffix = "photo", image_ext
             elif video_ext and video_ext not in {".m3u8", ".mpd", ".ts"}:
                 item_type, suffix = "video", video_ext
+            elif audio_ext:
+                item_type, suffix = "audio", audio_ext
             else:
                 continue
             key = _media_url_key(value)
             if key in seen:
                 continue
             seen.add(key)
-            prefix = "video" if item_type == "video" else "foto"
+            prefix = {"video": "video", "audio": "audio", "photo": "foto"}[item_type]
             count = sum(1 for item in found if item["type"] == item_type) + 1
             filename = Path(unquote(parsed.path)).name
             if not Path(filename).suffix:
                 filename = f"{prefix}-{count:03d}{suffix}"
             found.append({
                 "id": len(found) + 1, "sourceIndex": source_index, "type": item_type,
-                "kind": "video" if item_type == "video" else "image", "url": value, "directUrl": value,
+                "kind": "video" if item_type == "video" else "audio" if item_type == "audio" else "image", "url": value, "directUrl": value,
                 "thumbnail": value if item_type == "photo" else None, "extension": suffix.lstrip("."),
                 "filename": filename[:160], "label": f"{prefix.title()} {count}",
             })
@@ -2603,7 +2630,7 @@ def _safe_threads_media_url(value: str) -> bool:
 
 
 def _threads_page_shortcode(url: str, page_html: str) -> str | None:
-    match = re.search(r"/@[^/]+/post/([A-Za-z0-9_-]+)", urlparse(url).path)
+    match = re.search(r"(?:/@[^/]+/post/|/t/)([A-Za-z0-9_-]+)", urlparse(url).path)
     if match:
         return match.group(1)
     # /share/ links usually reveal the canonical /@user/post/CODE URL in og:url.
@@ -2611,7 +2638,7 @@ def _threads_page_shortcode(url: str, page_html: str) -> str | None:
         content = re.search(r'content=["\']([^"\']+)', match.group(0), re.I)
         if content:
             canonical = html_lib.unescape(content.group(1))
-            code_match = re.search(r"/@[^/]+/post/([A-Za-z0-9_-]+)", urlparse(canonical).path)
+            code_match = re.search(r"(?:/@[^/]+/post/|/t/)([A-Za-z0-9_-]+)", urlparse(canonical).path)
             if code_match:
                 return code_match.group(1)
     return None
@@ -2620,7 +2647,7 @@ def _threads_page_shortcode(url: str, page_html: str) -> str | None:
 def _threads_collect_post_dicts(page_html: str) -> list[dict]:
     """Read public post JSON blocks; fail closed when the page layout changes."""
     scripts = re.finditer(
-        r'<script\b(?=[^>]*\btype=["\']application/json["\'])[^>]*>(.*?)</script>',
+        r'<script\b(?=[^>]*(?:\btype=["\']application/json["\']|\bdata-sjs(?:\s|=|>)))[^>]*>(.*?)</script>',
         page_html, re.I | re.S,
     )
     posts: list[dict] = []
@@ -2662,6 +2689,32 @@ def _threads_best_image(media: dict) -> str | None:
     return max(valid, default=(0, None), key=lambda pair: pair[0])[1]
 
 
+def _threads_open_graph_items(page_html: str) -> list[dict]:
+    """Conservative fallback for public og:image/og:video data when app JSON changes."""
+    meta: dict[str, str] = {}
+    for tag in re.findall(r"<meta\b[^>]*>", page_html, re.I):
+        attrs = {key.lower(): html_lib.unescape(value) for key, value in re.findall(r'([\w:-]+)\s*=\s*"([^"]*)"', tag, re.I)}
+        attrs.update({key.lower(): html_lib.unescape(value) for key, value in re.findall(r"([\w:-]+)\s*=\s*'([^']*)'", tag, re.I)})
+        key = (attrs.get("property") or attrs.get("name") or "").lower()
+        value = attrs.get("content")
+        if key and value and key not in meta:
+            meta[key] = value.strip()
+    video_url = meta.get("og:video") or meta.get("og:video:url") or meta.get("twitter:player:stream")
+    image_url = meta.get("og:image") or meta.get("twitter:image")
+    result: list[dict] = []
+    if video_url and _safe_threads_media_url(video_url) and _is_direct_video_url(video_url):
+        ext = _video_extension_from_url(video_url) or ".mp4"
+        result.append({"id": 1, "sourceIndex": 1, "type": "video", "kind": "video", "url": video_url,
+                       "directUrl": video_url, "thumbnail": image_url if image_url and _safe_threads_media_url(image_url) else None,
+                       "extension": ext.lstrip("."), "filename": f"video-001{ext}", "label": "Video 1"})
+    elif image_url and _safe_threads_media_url(image_url):
+        ext = _image_extension_from_url(image_url) or ".jpg"
+        result.append({"id": 1, "sourceIndex": 1, "type": "photo", "kind": "image", "url": image_url,
+                       "directUrl": image_url, "thumbnail": image_url, "extension": ext.lstrip("."),
+                       "filename": f"foto-001{ext}", "label": "Foto 1"})
+    return result
+
+
 def _threads_media_items(url: str, page_html: str) -> list[dict]:
     """Return the target Threads post's ordered photo/video attachments."""
     posts = _threads_collect_post_dicts(page_html)
@@ -2670,7 +2723,7 @@ def _threads_media_items(url: str, page_html: str) -> list[dict]:
     if selected is None and not target and len(posts) == 1:
         selected = posts[0]
     if selected is None:
-        return []
+        return _normalise_media_items(_threads_open_graph_items(page_html))
 
     media_entries = selected.get("carousel_media")
     if not isinstance(media_entries, list) or not media_entries:
@@ -2721,7 +2774,7 @@ def _threads_media_items(url: str, page_html: str) -> list[dict]:
         })
         if len(items) >= MAX_GALLERY_ITEMS:
             break
-    return items
+    return _normalise_media_items(items) or _normalise_media_items(_threads_open_graph_items(page_html))
 
 
 def _threads_photo_items(url: str, page_html: str) -> list[dict]:
@@ -2827,6 +2880,14 @@ def _extension_from_mime(content_type: str) -> str | None:
     }.get(content_type.lower())
 
 
+def _audio_extension_from_mime(content_type: str) -> str | None:
+    return {
+        "audio/mpeg": "mp3", "audio/mp3": "mp3", "audio/mp4": "m4a", "audio/aac": "aac",
+        "audio/wav": "wav", "audio/x-wav": "wav", "audio/flac": "flac", "audio/ogg": "ogg",
+        "audio/opus": "opus", "audio/webm": "weba", "audio/x-ms-wma": "wma",
+    }.get(content_type.lower())
+
+
 def _looks_like_image(data: bytes, content_type: str) -> bool:
     if data.startswith(b"\xff\xd8\xff") or data.startswith(b"\x89PNG\r\n\x1a\n"):
         return True
@@ -2876,8 +2937,139 @@ def _video_extension_from_mime(content_type: str) -> str | None:
     }.get(content_type.lower())
 
 
-def _download_meta_media_items(url: str, platform: str, items: list[dict], indices: list[int]) -> tuple[Path, list[Path], list[dict]]:
-    """Stream selected photo/video items to disk independently; keep partial successes."""
+def _gallery_settings(payload: dict | None = None) -> dict:
+    payload = payload or {}
+    allowed = {
+        "photoFormat": {"original", "jpg", "png", "webp"},
+        "photoResolution": {"max", "1600", "1080", "720"},
+        "videoFormat": {"original", "mp4"},
+        "videoQuality": {"max", "1080", "720", "480"},
+        "audioFormat": {"original", "mp3", "m4a", "wav", "flac"},
+        "audioQuality": {"best", "320", "256", "192", "128"},
+    }
+    defaults = {"photoFormat": "original", "photoResolution": "max", "videoFormat": "original",
+                "videoQuality": "max", "audioFormat": "original", "audioQuality": "best"}
+    result = {}
+    for key, choices in allowed.items():
+        value = str(payload.get(key) or defaults[key]).lower().strip()
+        result[key] = value if value in choices else defaults[key]
+    return result
+
+
+def _gallery_item_type(path: Path) -> str:
+    suffix = path.suffix.lower()
+    if suffix in VIDEO_EXTENSIONS:
+        return "video"
+    if suffix in AUDIO_EXTENSIONS:
+        return "audio"
+    return "photo"
+
+
+def _transcode_media_file(path: Path, media_type: str, settings: dict, max_bytes: int | None = None) -> Path:
+    """Apply requested output format/quality. Defaults preserve source bytes."""
+    ffmpeg = shutil.which("ffmpeg")
+    suffix = path.suffix.lower()
+    args = [ffmpeg or "ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-threads", "1", "-i", str(path)]
+    output = path
+    if media_type == "photo":
+        requested_format = settings["photoFormat"]
+        dimension = settings["photoResolution"]
+        needs_scale = dimension != "max"
+        if suffix == ".gif" and (requested_format != "original" or needs_scale):
+            raise RuntimeError("GIF animasi dipertahankan dalam resolusi dan format asli agar animasinya tidak hilang.")
+        target_ext = suffix if requested_format == "original" else f".{requested_format}"
+        if target_ext == suffix and not needs_scale:
+            return path
+        output = path.with_name(path.stem + "-petik" + target_ext)
+        if needs_scale:
+            args += ["-vf", f"scale=w='min(iw,{dimension})':h='min(ih,{dimension})':force_original_aspect_ratio=decrease"]
+        if target_ext == ".jpg":
+            args += ["-frames:v", "1", "-q:v", "2"]
+        elif target_ext == ".webp":
+            args += ["-frames:v", "1", "-c:v", "libwebp", "-quality", "90"]
+        elif target_ext == ".png":
+            args += ["-frames:v", "1", "-c:v", "png"]
+        args += [str(output)]
+    elif media_type == "video":
+        requested_format = settings["videoFormat"]
+        quality = settings["videoQuality"]
+        if requested_format == "original" and quality == "max":
+            return path
+        height = None if quality == "max" else int(quality)
+        output_ext = ".mp4" if requested_format == "mp4" or height else suffix
+        output = path.with_name(path.stem + "-petik" + output_ext)
+        if height:
+            args += ["-vf", f"scale=w='min(iw,iw*{height}/ih)':h='min(ih,{height})':force_original_aspect_ratio=decrease"]
+        if output_ext == ".mp4":
+            args += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart"]
+        else:
+            args += ["-c", "copy"]
+        args += [str(output)]
+    else:
+        requested_format = settings["audioFormat"]
+        quality = settings["audioQuality"]
+        if requested_format == "original" and quality == "best":
+            return path
+        target_ext = suffix if requested_format == "original" else f".{requested_format}"
+        output = path.with_name(path.stem + "-petik" + target_ext)
+        if target_ext == ".mp3":
+            args += ["-c:a", "libmp3lame"]
+            args += (["-q:a", "0"] if quality == "best" else ["-b:a", f"{quality}k"])
+        elif target_ext == ".m4a":
+            args += ["-c:a", "aac", "-b:a", f"{quality if quality != 'best' else '256'}k"]
+        elif target_ext == ".wav":
+            args += ["-c:a", "pcm_s16le"]
+        elif target_ext == ".flac":
+            args += ["-c:a", "flac"]
+        elif target_ext in {".ogg", ".opus", ".weba", ".webm"}:
+            args += ["-c:a", "libopus"]
+            if quality != "best": args += ["-b:a", f"{quality}k"]
+        elif target_ext == ".aac":
+            args += ["-c:a", "aac"]
+            if quality != "best": args += ["-b:a", f"{quality}k"]
+        elif target_ext == ".wma":
+            args += ["-c:a", "wmav2"]
+            if quality != "best": args += ["-b:a", f"{quality}k"]
+        args += [str(output)]
+    if not ffmpeg:
+        raise RuntimeError("FFmpeg belum tersedia di server untuk mengubah format atau kualitas media.")
+    try:
+        result = subprocess.run(args, capture_output=True, text=True, timeout=240, check=False)
+        if result.returncode != 0 or not output.exists() or output.stat().st_size <= 0:
+            detail = (result.stderr or "Konversi media gagal.").strip().splitlines()[-1][:220]
+            raise RuntimeError(detail)
+        limit = max_bytes or (MAX_GALLERY_VIDEO_BYTES if media_type == "video" else MAX_GALLERY_FILE_BYTES)
+        if output.stat().st_size > limit:
+            output.unlink(missing_ok=True)
+            raise RuntimeError("Hasil konversi melebihi batas ukuran berkas Petik.")
+        path.unlink(missing_ok=True)
+        return output
+    except subprocess.TimeoutExpired as exc:
+        output.unlink(missing_ok=True)
+        raise RuntimeError("Konversi media melewati batas waktu server.") from exc
+
+
+def _apply_gallery_settings(files: list[Path], payload: dict | None = None) -> tuple[list[Path], list[dict]]:
+    """Apply requested settings per file; keep successful items if one conversion fails."""
+    settings = _gallery_settings(payload)
+    result: list[Path] = []
+    failures: list[dict] = []
+    for path in files:
+        media_type = _gallery_item_type(path)
+        try:
+            result.append(_transcode_media_file(path, media_type, settings))
+        except Exception as exc:
+            failures.append({
+                "type": media_type,
+                "filename": path.name[:140],
+                "message": str(exc)[:180] or "Pengaturan media gagal diterapkan.",
+            })
+            path.unlink(missing_ok=True)
+    return result, failures
+
+
+def _download_meta_media_items(url: str, platform: str, items: list[dict], indices: list[int], settings: dict | None = None) -> tuple[Path, list[Path], list[dict]]:
+    """Stream selected photo/video/audio items to disk independently; keep partial successes."""
     if not indices or len(indices) > MAX_GALLERY_ITEMS:
         raise ValueError(f"Pilih 1 sampai {MAX_GALLERY_ITEMS} media.")
     chosen_indices = set(indices)
@@ -2900,8 +3092,8 @@ def _download_meta_media_items(url: str, platform: str, items: list[dict], indic
             for position, item in enumerate(chosen, 1):
                 media_type = item.get("type") or ("video" if item.get("kind") == "video" else "photo")
                 media_url = str(item.get("url") or "")
-                prefix = "video" if media_type == "video" else "foto"
-                extension = str(item.get("extension") or ("mp4" if media_type == "video" else "jpg")).lower().lstrip(".")
+                prefix = {"video": "video", "audio": "audio", "photo": "foto"}.get(media_type, "foto")
+                extension = str(item.get("extension") or {"video": "mp4", "audio": "m4a", "photo": "jpg"}.get(media_type, "jpg")).lower().lstrip(".")
                 path = job_dir / f"{prefix}-{position:03d}.{extension}"
                 try:
                     is_safe = _safe_threads_media_url(media_url) if platform == "threads" else _safe_social_media_url(media_url)
@@ -2918,7 +3110,7 @@ def _download_meta_media_items(url: str, platform: str, items: list[dict], indic
                             for chunk in response.iter_bytes():
                                 item_bytes += len(chunk)
                                 if item_bytes > max_bytes:
-                                    label = "Video" if media_type == "video" else "Foto"
+                                    label = {"video": "Video", "audio": "Audio", "photo": "Foto"}.get(media_type, "Media")
                                     raise RuntimeError(f"{label} melebihi batas ukuran per berkas.")
                                 if len(first_bytes) < 32:
                                     first_bytes.extend(chunk[:32 - len(first_bytes)])
@@ -2927,6 +3119,10 @@ def _download_meta_media_items(url: str, platform: str, items: list[dict], indic
                         if not content_type.startswith("video/") and not _looks_like_video(bytes(first_bytes), content_type):
                             raise RuntimeError("Isi berkas CDN bukan video yang valid.")
                         resolved_extension = _video_extension_from_mime(content_type) or extension
+                    elif media_type == "audio":
+                        if not content_type.startswith("audio/"):
+                            raise RuntimeError("Isi berkas CDN bukan audio yang valid.")
+                        resolved_extension = _audio_extension_from_mime(content_type) or extension
                     else:
                         if not content_type.startswith("image/") or not _looks_like_image(bytes(first_bytes), content_type):
                             raise RuntimeError("Isi berkas CDN bukan gambar yang valid.")
@@ -2955,9 +3151,9 @@ def _download_meta_media_items(url: str, platform: str, items: list[dict], indic
         shutil.rmtree(job_dir, ignore_errors=True)
         raise
 
-def _download_social_gallery_items(url: str, platform: str, items: list[dict], indices: list[int]) -> tuple[Path, list[Path], list[dict]]:
-    """Compatibility wrapper; now supports both photos and videos."""
-    return _download_meta_media_items(url, platform, items, indices)
+def _download_social_gallery_items(url: str, platform: str, items: list[dict], indices: list[int], settings: dict | None = None) -> tuple[Path, list[Path], list[dict]]:
+    """Compatibility wrapper; supports photos, videos and audio media."""
+    return _download_meta_media_items(url, platform, items, indices, settings=settings)
 
 def _download_threads_gallery_files(url: str, indices: list[int]) -> tuple[Path, list[Path], list[dict]]:
     items = _threads_list_media(url)
@@ -3067,6 +3263,7 @@ def _inspect_payload(url: str, platform: str) -> dict:
     title = str((info or {}).get("title") or (f"Media · {platform.title()}" if media_items else "Media"))[:300]
     video_count = sum(1 for item in media_items if item.get("type") == "video")
     photo_count = sum(1 for item in media_items if item.get("type") == "photo")
+    audio_count = sum(1 for item in media_items if item.get("type") == "audio")
     return {
         "success": True,
         "status": "ready",
@@ -3081,7 +3278,7 @@ def _inspect_payload(url: str, platform: str) -> dict:
         "audioOptions": audios,
         "mediaItems": media_items,
         "photoItems": photo_items,
-        "mediaCounts": {"total": len(media_items), "photos": photo_count, "videos": video_count},
+        "mediaCounts": {"total": len(media_items), "photos": photo_count, "videos": video_count, "audios": audio_count},
         "galleryAvailable": bool(media_items),
         "galleryLimit": MAX_GALLERY_ITEMS,
         "mediaLimit": MAX_GALLERY_ITEMS,
@@ -3107,7 +3304,7 @@ def _download_gallery_files(url: str, indices: list[int]) -> tuple[Path, list[Pa
     try:
         result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8",
                                 errors="replace", timeout=150, check=False)
-        files = sorted(path for path in job_dir.rglob("*") if path.is_file() and path.suffix.lower() in (IMAGE_EXTENSIONS | VIDEO_EXTENSIONS))
+        files = sorted(path for path in job_dir.rglob("*") if path.is_file() and path.suffix.lower() in (IMAGE_EXTENSIONS | VIDEO_EXTENSIONS | AUDIO_EXTENSIONS))
         if result.returncode not in (0, 1) or not files:
             detail = (result.stderr or result.stdout or "Extractor galeri tidak menemukan media yang dipilih.").strip().splitlines()[-1][:240]
             raise RuntimeError(detail or "Gagal mengunduh media dari sumber.")
@@ -3187,8 +3384,10 @@ def _download_progress_hooks(url: str, mode: str) -> dict:
     return {"progress_hooks": [progress_hook], "postprocessor_hooks": [postprocessor_hook]}
 
 
-def _download_media_impl(url: str, mode: str, quality: str, reuse_info: dict | None = None) -> tuple[Path, str, dict]:
+def _download_media_impl(url: str, mode: str, quality: str, reuse_info: dict | None = None, output_format: str = "original", audio_quality: str = "best") -> tuple[Path, str, dict]:
     quality = str(quality or "max").strip().lower()
+    output_format = str(output_format or "original").strip().lower()
+    audio_quality = str(audio_quality or "best").strip().lower()
     if quality not in {"max", "best"}:
         try:
             height_limit = int(quality)
@@ -3197,9 +3396,15 @@ def _download_media_impl(url: str, mode: str, quality: str, reuse_info: dict | N
         except ValueError:
             quality = "max"
     if mode == "audio":
+        if output_format not in {"original", "mp3", "m4a", "wav", "flac"}:
+            output_format = "original"
+        if audio_quality not in {"best", "320", "256", "192", "128"}:
+            audio_quality = "best"
         fmt = "bestaudio/best"
-        postprocessors = [{"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": "0"}]
+        postprocessors = []
     else:
+        if output_format not in {"original", "mp4"}:
+            output_format = "original"
         fmt = "bestvideo+bestaudio/best" if quality in {"max", "best"} else f"bestvideo[height<={quality}]+bestaudio/best[height<={quality}]"
         postprocessors = []
 
@@ -3253,7 +3458,6 @@ def _download_media_impl(url: str, mode: str, quality: str, reuse_info: dict | N
             "outtmpl": outtmpl,
             "match_filter": duration_filter,
             "max_filesize": MAX_FILE_BYTES,
-            "merge_output_format": "mp4",
             "postprocessors": postprocessors,
             "restrictfilenames": True,
             "windowsfilenames": True,
@@ -3262,6 +3466,10 @@ def _download_media_impl(url: str, mode: str, quality: str, reuse_info: dict | N
             "concurrent_fragment_downloads": 3,
             "fragment_retries": 2,
         })
+        if mode == "video" and output_format == "mp4":
+            options["merge_output_format"] = "mp4"
+        elif mode == "video" and output_format == "original":
+            options.pop("merge_output_format", None)
         if platform == "youtube":
             options.update(YOUTUBE_RETRY_OPTIONS)
         try:
@@ -3283,24 +3491,36 @@ def _download_media_impl(url: str, mode: str, quality: str, reuse_info: dict | N
 
             candidates = [
                 path for path in job_dir.rglob("*")
-                if path.is_file() and path.suffix.lower() not in {
-                    ".jpg", ".jpeg", ".webp", ".json", ".description", ".vtt", ".srt", ".part"
-                }
+                if path.is_file() and path.suffix.lower() not in (
+                    IMAGE_EXTENSIONS | {".json", ".description", ".vtt", ".srt", ".part", ".ass", ".lrc", ".txt"}
+                )
             ]
             if not candidates:
                 raise RuntimeError("Extractor membaca tautan, tetapi berkas media tidak terbentuk.")
             file_path = max(candidates, key=lambda path: path.stat().st_size)
+            if mode == "audio" and (output_format != "original" or audio_quality != "best"):
+                file_path = _transcode_media_file(
+                    file_path, "audio",
+                    _gallery_settings({"audioFormat": output_format, "audioQuality": audio_quality}),
+                    max_bytes=MAX_FILE_BYTES,
+                )
+            elif mode == "video" and (output_format == "mp4" or quality not in {"max", "best"}):
+                file_path = _transcode_media_file(
+                    file_path, "video",
+                    _gallery_settings({"videoFormat": output_format, "videoQuality": quality}),
+                    max_bytes=MAX_FILE_BYTES,
+                )
             size = file_path.stat().st_size
             if size <= 0 or size > MAX_FILE_BYTES:
                 raise RuntimeError(f"Ukuran berkas di luar batas Petik (maksimal {MAX_FILE_BYTES // (1024 * 1024)} MB).")
-            if mode == "audio" and file_path.suffix.lower() != ".mp3":
-                raise RuntimeError("Konversi audio MP3 tidak selesai. Coba lagi atau pilih video.")
+            if mode == "audio" and file_path.suffix.lower() not in (AUDIO_EXTENSIONS | {".webm"}):
+                raise RuntimeError("Extractor tidak menghasilkan format audio yang didukung.")
             if mode == "video" and file_path.suffix.lower() not in {".mp4", ".m4v", ".mov", ".webm", ".mkv"}:
                 raise RuntimeError("Format video hasil ekstraksi tidak didukung.")
             if platform == "youtube":
                 _record_youtube_attempt(str(client), "download-success")
                 _cache_youtube_client(url, str(client))
-            return file_path, _safe_filename(info, "mp3" if mode == "audio" else file_path.suffix.lstrip(".")), info
+            return file_path, _safe_filename(info, file_path.suffix.lstrip(".") or ("mp3" if mode == "audio" else "mp4")), info
         except Exception as exc:
             last_error = exc
             shutil.rmtree(job_dir, ignore_errors=True)
@@ -3328,10 +3548,10 @@ def _download_media_impl(url: str, mode: str, quality: str, reuse_info: dict | N
     raise RuntimeError("Unduhan tidak berhasil.")
 
 
-def _download_media(url: str, mode: str, quality: str) -> tuple[Path, str, dict]:
+def _download_media(url: str, mode: str, quality: str, output_format: str = "original", audio_quality: str = "best") -> tuple[Path, str, dict]:
     platform = _normalise_and_validate(url)[1]
     if platform != "youtube":
-        return _download_media_impl(url, mode, quality)
+        return _download_media_impl(url, mode, quality, output_format=output_format, audio_quality=audio_quality)
     try:
         with YOUTUBE_ATTEMPT_LOCK:
             followup = _consume_youtube_inspect_cache(url)
@@ -3343,8 +3563,8 @@ def _download_media(url: str, mode: str, quality: str) -> tuple[Path, str, dict]
             def _run_download():
                 first = holder.pop("info", None)
                 if first:
-                    return _download_media_impl(url, mode, quality, reuse_info=first)
-                return _download_media_impl(url, mode, quality)
+                    return _download_media_impl(url, mode, quality, reuse_info=first, output_format=output_format, audio_quality=audio_quality)
+                return _download_media_impl(url, mode, quality, output_format=output_format, audio_quality=audio_quality)
 
             return _with_youtube_rotation(_run_download, prefer_proxy=(reuse or {}).get("_petik_proxy"))
     finally:
@@ -3447,10 +3667,10 @@ def _normalise_request(payload: dict):
         return None, _error("error.api.link.unsupported", str(exc), 400)
 
 
-def _run_download(url: str, platform: str, mode: str, quality: str, request: Request):
+def _run_download(url: str, platform: str, mode: str, quality: str, request: Request, output_format: str = "original", audio_quality: str = "best"):
     _set_download_progress(url, mode, "preparing")
     try:
-        path, filename, info = _download_media(url, mode, quality)
+        path, filename, info = _download_media(url, mode, quality, output_format=output_format, audio_quality=audio_quality)
         token = _store_file(path, filename)
         _set_download_progress(url, mode, "ready", 100.0)
         return {
@@ -3467,11 +3687,11 @@ def _run_download(url: str, platform: str, mode: str, quality: str, request: Req
 
 @app.get("/")
 def server_info(request: Request):
-    features = ["inspect", "quality-picker", "audio-mp3"]
+    features = ["inspect", "quality-picker", "audio-format-quality", "photo-format-resolution", "video-format-resolution", "original-quality-default"]
     if SERVICE_ROLE != "social":
         features.append("youtube-po-token-provider")
     if SERVICE_ROLE != "youtube":
-        features += ["mixed-media-gallery", "multi-media-selection", "mixed-media-zip-download", "threads-public-photo-video-gallery"]
+        features += ["mixed-media-gallery", "multi-media-selection", "mixed-media-zip-download", "threads-public-photo-video-gallery", "multi-format-per-media-type"]
     features.append("temporary-tunnel")
     return {
         "cobalt": {
@@ -3624,6 +3844,16 @@ def health():
         "role": SERVICE_ROLE,
         "services": SERVICES,
         "engine": "yt-dlp+gallery-dl+ffmpeg+pot-providers",
+        "ffmpegAvailable": bool(shutil.which("ffmpeg")),
+        "mediaOutputOptions": {
+            "photoFormats": ["original", "jpg", "png", "webp"],
+            "photoMaxSidePixels": ["max", 1600, 1080, 720],
+            "videoFormats": ["original", "mp4"],
+            "videoMaxHeight": ["max", 1080, 720, 480],
+            "audioFormats": ["original", "mp3", "m4a", "wav", "flac"],
+            "audioBitrateKbps": ["best", 320, 256, 192, 128],
+            "default": {"photoFormat": "original", "photoResolution": "max", "videoFormat": "original", "videoQuality": "max", "audioFormat": "original", "audioQuality": "best"},
+        },
         "youtubePoTokenProvider": effective_provider,
         "youtubePoTokenProviderMode": provider_mode,
         "youtubePoTokenProviderEnabled": bool(wpc_ready or pot_provider["enabled"]),
@@ -3680,7 +3910,7 @@ def health():
         "galleryDlAvailable": bool(_gallery_command()),
         "galleryDlVersion": _gallery_version(),
         "galleryPlatforms": sorted(GALLERY_PLATFORMS | {"threads"}),
-        "threadsMediaResolver": "public-page-json-photo-video",
+        "threadsMediaResolver": "public-page-json-data-sjs-open-graph-photo-video",
         "threadsPhotoResolver": "public-page-json",
         "instagramMediaResolver": "gallery-dl+logged-out-graphql+page-json-photo-video",
         "instagramPhotoResolver": "gallery-dl+logged-out-graphql+page-json",
@@ -3809,7 +4039,7 @@ def youtube_network_diagnostics(request: Request):
         try:
             req = urllib.request.Request(
                 target,
-                headers={"User-Agent": "Mozilla/5.0 Petik-Network-Diagnostic/1.21.1", "Accept": "*/*"},
+                headers={"User-Agent": "Mozilla/5.0 Petik-Network-Diagnostic/1.22.0", "Accept": "*/*"},
                 method="GET",
             )
             with urllib.request.urlopen(req, timeout=8) as response:
@@ -3922,13 +4152,20 @@ def download_gallery(payload: dict, request: Request):
             job_dir, files = _download_gallery_files(url, source_indices)
             failures = _gallery_download_failures(items, raw_indices, source_indices, files)
 
+        # Apply format/resolution/bitrate settings exactly once per selected file.
+        files, setting_failures = _apply_gallery_settings(files, payload)
+        failures.extend(setting_failures)
+        if not files:
+            detail = failures[0].get("message") if failures else "Tidak ada media yang berhasil diproses."
+            raise RuntimeError(f"Tidak ada media yang berhasil diproses dengan pengaturan ini. {detail}")
+
         zip_requested = bool(payload.get("zip"))
         if zip_requested:
             archive = job_dir / "petik-media.zip"
             with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_STORED) as bundle:
                 for index, file_path in enumerate(files, 1):
                     suffix = file_path.suffix.lower()
-                    prefix = "video" if suffix in VIDEO_EXTENSIONS else "foto"
+                    prefix = "video" if suffix in VIDEO_EXTENSIONS else "audio" if suffix in AUDIO_EXTENSIONS else "foto"
                     bundle.write(file_path, arcname=f"{prefix}-{index:03d}{suffix}")
             token = _store_file(archive, "petik-media.zip")
             job_dir = None
@@ -3940,7 +4177,7 @@ def download_gallery(payload: dict, request: Request):
         for index, file_path in enumerate(files, 1):
             single_dir = Path(tempfile.mkdtemp(prefix="gallery-file-", dir=TEMP_ROOT))
             suffix = file_path.suffix.lower()
-            prefix = "video" if suffix in VIDEO_EXTENSIONS else "foto"
+            prefix = "video" if suffix in VIDEO_EXTENSIONS else "audio" if suffix in AUDIO_EXTENSIONS else "foto"
             target = single_dir / (file_path.name[:140] or f"{prefix}-{index:03d}{suffix}")
             shutil.copy2(file_path, target)
             token = _store_file(target, target.name)
@@ -3972,8 +4209,10 @@ def download_media(payload: dict, request: Request):
         mode = "audio" if payload.get("mode") == "audio" else "video"
         if mode == "audio" and platform == "soundcloud":
             mode = "audio"
-        quality = str(payload.get("quality") or ("best" if mode == "audio" else "720"))
-        return _run_download(url, platform, mode, quality, request)
+        quality = str(payload.get("quality") or ("best" if mode == "audio" else "max"))
+        output_format = str(payload.get("format") or "original")
+        audio_quality = str(payload.get("audioQuality") or "best")
+        return _run_download(url, platform, mode, quality, request, output_format, audio_quality)
     finally:
         download_slots.release()
 
@@ -3989,8 +4228,10 @@ def cobalt_compatible_extract(payload: dict, request: Request):
             return error
         url, platform = normalised
         mode = "audio" if payload.get("downloadMode") == "audio" or platform == "soundcloud" else "video"
-        quality = str(payload.get("videoQuality") or "720")
-        return _run_download(url, platform, mode, quality, request)
+        quality = str(payload.get("videoQuality") or "max")
+        output_format = str(payload.get("format") or "original")
+        audio_quality = str(payload.get("audioQuality") or "best")
+        return _run_download(url, platform, mode, quality, request, output_format, audio_quality)
     finally:
         download_slots.release()
 
