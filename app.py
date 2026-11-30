@@ -21,6 +21,7 @@ import time
 import zipfile
 import urllib.error
 import urllib.request
+import urllib.parse
 from contextlib import contextmanager
 from collections import defaultdict, deque
 from pathlib import Path
@@ -40,7 +41,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from yt_dlp import YoutubeDL
 
-APP_VERSION = "1.26.0"
+APP_VERSION = "1.27.0"
 MAX_GALLERY_ITEMS = max(1, min(30, int(os.getenv("MAX_GALLERY_ITEMS", "20"))))
 MAX_GALLERY_SOURCE_ITEMS = MAX_GALLERY_ITEMS * 2  # Mixed carousels can contain video entries between photos.
 MAX_GALLERY_FILE_BYTES = int(os.getenv("MAX_GALLERY_FILE_MB", "20")) * 1024 * 1024
@@ -69,7 +70,7 @@ TEMP_ROOT.mkdir(parents=True, exist_ok=True)
 ALL_SERVICES = [
     "youtube", "instagram", "facebook", "tiktok", "twitter",
     "reddit", "vimeo", "pinterest", "soundcloud", "telegram", "threads", "snapchat",
-    "dailymotion", "linkedin",
+    "dailymotion", "linkedin", "spotify", "applemusic",
 ]
 
 
@@ -112,7 +113,7 @@ HOSTS = {
     "threads.net", "threads.com",
     "snapchat.com",
     "dailymotion.com", "dai.ly",
-    "linkedin.com",
+    "linkedin.com", "spotify.com", "spotify.link", "music.apple.com", "itunes.apple.com", "apple.co",
 }
 
 app = FastAPI(title="Petik Universal Extractor API", version=APP_VERSION)
@@ -633,6 +634,10 @@ def _normalise_and_validate(raw_url: str) -> tuple[str, str]:
         platform = "pinterest"
     elif host == "soundcloud.com" or host.endswith(".soundcloud.com"):
         platform = "soundcloud"
+    elif host == "spotify.link" or host == "spotify.com" or host.endswith(".spotify.com"):
+        platform = "spotify"
+    elif host == "apple.co" or host.endswith(".apple.co") or host == "music.apple.com" or host.endswith(".music.apple.com") or host == "itunes.apple.com" or host.endswith(".itunes.apple.com"):
+        platform = "applemusic"
     elif host == "youtube.com" or host.endswith(".youtube.com") or host in {"youtu.be", "youtube-nocookie.com"}:
         platform = "youtube"
     elif host == "instagram.com" or host.endswith(".instagram.com") or host == "instagr.am":
@@ -4080,6 +4085,7 @@ def _reddit_public_page(url: str) -> tuple[str, str]:
     current = url
     session = None
     client = None
+    tried_old_reddit = False
     try:
         if HAS_CURL_CFFI and curl_requests is not None:
             session = curl_requests.Session(impersonate="chrome")
@@ -4104,6 +4110,12 @@ def _reddit_public_page(url: str) -> tuple[str, str]:
                 current = urljoin(current, location)
                 continue
             if status != 200:
+                # Best-effort first-party HTML fallback only. This does not add
+                # credentials or attempt to circumvent Reddit's access controls.
+                if not tried_old_reddit and status in (403, 404, 429, 500, 502, 503, 504) and host in {"www.reddit.com", "reddit.com"}:
+                    tried_old_reddit = True
+                    current = parsed._replace(netloc="old.reddit.com").geturl()
+                    continue
                 outcome = "rate_limited" if status == 429 else "blocked" if status == 403 else "upstream_error" if status >= 500 else "http_error"
                 _set_reddit_public_diagnostics(lastOutcome=outcome, lastHttpStatus=status, lastStage="page_fetch", lastContentType=content_type,
                                                lastBlockType="http_403" if status == 403 else "http_429" if status == 429 else None)
@@ -4151,7 +4163,8 @@ def _reddit_json_media_items_from_data(data: dict) -> list[dict]:
                         video_urls.append(html_lib.unescape(value).replace("&amp;", "&"))
     preview = data.get("preview")
     images = preview.get("images") if isinstance(preview, dict) else None
-    if isinstance(images, list):
+    # Reddit preview images for a video are thumbnails, not extra photo attachments.
+    if not video_urls and isinstance(images, list):
         for image in images:
             if not isinstance(image, dict):
                 continue
@@ -4192,23 +4205,22 @@ def _reddit_json_media_items_from_data(data: dict) -> list[dict]:
                       "directUrl": value, "downloadMethod": "direct", "extension": ext.lstrip("."),
                       "filename": f"video-001{ext}", "label": "Video 1"})
         break
-    if not items:
-        for value in image_urls:
-            if not _safe_reddit_media_url(value):
-                continue
-            ext = _image_extension_from_url(value)
-            if not ext:
-                continue
-            key = _media_url_key(value)
-            if key in seen:
-                continue
-            seen.add(key)
-            items.append({"id": len(items) + 1, "sourceIndex": len(items) + 1, "type": "photo", "kind": "image",
-                          "url": value, "directUrl": value, "downloadMethod": "direct", "thumbnail": value,
-                          "extension": ext.lstrip("."), "filename": f"foto-{len(items)+1:03d}{ext}",
-                          "label": f"Foto {len(items)+1}"})
-            if len(items) >= MAX_GALLERY_ITEMS:
-                break
+    for value in image_urls:
+        if not _safe_reddit_media_url(value):
+            continue
+        ext = _image_extension_from_url(value)
+        if not ext:
+            continue
+        key = _media_url_key(value)
+        if key in seen:
+            continue
+        seen.add(key)
+        items.append({"id": len(items) + 1, "sourceIndex": len(items) + 1, "type": "photo", "kind": "image",
+                      "url": value, "directUrl": value, "downloadMethod": "direct", "thumbnail": value,
+                      "extension": ext.lstrip("."), "filename": f"foto-{len(items)+1:03d}{ext}",
+                      "label": f"Foto {len(items)+1}"})
+        if len(items) >= MAX_GALLERY_ITEMS:
+            break
     return _normalise_media_items(items)
 
 
@@ -4254,7 +4266,7 @@ def _reddit_public_media_items_from_html(page_html: str, page_url: str) -> list[
         elif host in {"i.redd.it", "preview.redd.it", "external-preview.redd.it"} and _image_extension_from_url(value):
             image_urls.append(value)
     # Search known application/json payloads for the same post-scoped objects.
-    for match in re.finditer(r"<script\b[^>]*type=[\"']application/json[\"'][^>]*>(.*?)</script\s*>", text, re.I | re.S):
+    for match in re.finditer(r"<script\b[^>]*type=[\"']application/(?:ld\+)?json[\"'][^>]*>(.*?)</script\s*>", text, re.I | re.S):
         raw = match.group(1).strip()
         if not raw or len(raw) > 3 * 1024 * 1024:
             continue
@@ -4435,7 +4447,167 @@ def _gallery_media_for_post(url: str, platform: str, info: dict | None) -> list[
     return _normalise_media_items(items)
 
 
+MUSIC_LINK_PLATFORMS = {"spotify", "applemusic"}
+SPOTIFY_LINK_HOSTS = {"spotify.com", "open.spotify.com", "spotify.link"}
+APPLE_MUSIC_LINK_HOSTS = {"music.apple.com", "itunes.apple.com", "apple.co"}
+
+
+def _host_matches(host: str, allowed: set[str]) -> bool:
+    host = (host or "").lower().rstrip(".")
+    return any(host == item or host.endswith("." + item) for item in allowed)
+
+
+def _music_page_metadata(html_text: str) -> dict:
+    """Read only public Open Graph metadata; do not inspect authenticated app state."""
+    result: dict[str, str] = {}
+    for tag in re.findall(r"<meta\b[^>]*>", html_text or "", re.I):
+        attrs = {}
+        for key, _quote, value in re.findall(r"([\w:-]+)\s*=\s*([\"'])(.*?)\2", tag, re.I):
+            attrs[key.lower()] = html_lib.unescape(value).replace("&amp;", "&")
+        key = (attrs.get("property") or attrs.get("name") or "").lower()
+        value = attrs.get("content")
+        if key and value:
+            result[key] = value
+    title = result.get("og:title") or result.get("twitter:title")
+    if not title:
+        match = re.search(r"<title[^>]*>(.*?)</title>", html_text or "", re.I | re.S)
+        if match:
+            title = html_lib.unescape(re.sub(r"<[^>]+>", "", match.group(1))).strip()
+    return {
+        "title": title or "",
+        "author": result.get("music:musician") or result.get("og:site_name") or "",
+        "thumbnail": result.get("og:image") or result.get("twitter:image") or "",
+        "description": result.get("og:description") or result.get("description") or "",
+    }
+
+
+def _fetch_apple_music_page(url: str) -> tuple[str, str]:
+    """Follow only first-party Apple Music short links, validating every redirect."""
+    current = url
+    headers = {"User-Agent": "Mozilla/5.0 (compatible; Petik/1.27; +https://taupik15.github.io/petik/)",
+               "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8"}
+    with httpx.Client(timeout=httpx.Timeout(12.0, connect=6.0), follow_redirects=False, headers=headers) as client:
+        for _ in range(6):
+            parsed = urlparse(current)
+            host = (parsed.hostname or "").lower()
+            if parsed.scheme != "https" or not _host_matches(host, APPLE_MUSIC_LINK_HOSTS):
+                raise RuntimeError("Tautan Apple Music mengarah ke alamat yang tidak diizinkan.")
+            response = client.get(current)
+            if response.status_code in (301, 302, 303, 307, 308):
+                location = response.headers.get("location")
+                if not location:
+                    break
+                current = urljoin(current, location)
+                continue
+            response.raise_for_status()
+            if "html" not in (response.headers.get("content-type") or "").lower():
+                raise RuntimeError("Halaman Apple Music tidak mengembalikan metadata HTML.")
+            return current, str(response.text or "")[:3 * 1024 * 1024]
+    raise RuntimeError("Tautan Apple Music tidak dapat diarahkan ke halaman katalog publik.")
+
+
+def _apple_music_lookup(url: str) -> dict | None:
+    parsed = urlparse(url)
+    query = parse_qs(parsed.query)
+    track_ids = query.get("i") or []
+    if not track_ids and re.search(r"/song/", parsed.path, re.I):
+        match = re.search(r"/(\d+)(?:/)?$", parsed.path)
+        if match:
+            track_ids = [match.group(1)]
+    if not track_ids or not str(track_ids[0]).isdigit():
+        return None
+    response = httpx.get("https://itunes.apple.com/lookup", params={"id": str(track_ids[0]), "country": (parsed.path.split("/")[1] if len(parsed.path.split("/")) > 1 and len(parsed.path.split("/")[1]) == 2 else "us")}, timeout=httpx.Timeout(10.0, connect=5.0), headers={"User-Agent": "Petik/1.27"})
+    response.raise_for_status()
+    payload = response.json()
+    results = payload.get("results") if isinstance(payload, dict) else None
+    return next((item for item in results or [] if isinstance(item, dict) and item.get("kind") == "song"), None)
+
+
+def _resolve_spotify_url(url: str) -> str:
+    """Resolve Spotify short/share links only through Spotify-owned HTTPS hosts."""
+    current = url
+    parsed = urlparse(current)
+    host = (parsed.hostname or "").lower()
+    if host == "open.spotify.com":
+        return current
+    if not _host_matches(host, SPOTIFY_LINK_HOSTS):
+        raise RuntimeError("Tautan Spotify tidak valid.")
+    with httpx.Client(timeout=httpx.Timeout(10.0, connect=5.0), follow_redirects=False,
+                      headers={"User-Agent": "Petik/1.27", "Accept": "text/html,application/json;q=0.9,*/*;q=0.8"}) as client:
+        for _ in range(6):
+            parsed = urlparse(current)
+            host = (parsed.hostname or "").lower()
+            if parsed.scheme != "https" or not _host_matches(host, SPOTIFY_LINK_HOSTS):
+                raise RuntimeError("Tautan Spotify mengarah ke alamat yang tidak diizinkan.")
+            response = client.get(current)
+            if response.status_code in (301, 302, 303, 307, 308):
+                location = response.headers.get("location")
+                if not location:
+                    break
+                current = urljoin(current, location)
+                continue
+            response.raise_for_status()
+            if host == "open.spotify.com":
+                return current
+            canonical = re.search(r"<link\b[^>]*rel=[\"']canonical[\"'][^>]*href=[\"'](https://open\.spotify\.com/[^\"']+)", str(response.text or ""), re.I)
+            candidate = html_lib.unescape(canonical.group(1)) if canonical else ""
+            candidate_host = (urlparse(candidate).hostname or "").lower()
+            if candidate and candidate_host == "open.spotify.com":
+                return candidate
+            raise RuntimeError("Tautan singkat Spotify tidak mengarah ke halaman lagu yang didukung.")
+    raise RuntimeError("Tautan Spotify tidak dapat diarahkan ke halaman katalog.")
+
+
+def _inspect_music_link(url: str, platform: str) -> dict:
+    """Resolve safe catalog metadata. Music-service catalog streams are never exposed as download files."""
+    if platform == "spotify":
+        canonical_url = _resolve_spotify_url(url)
+        response = httpx.get("https://open.spotify.com/oembed", params={"url": canonical_url}, timeout=httpx.Timeout(10.0, connect=5.0), headers={"Accept": "application/json", "User-Agent": "Petik/1.27"})
+        response.raise_for_status()
+        payload = response.json()
+        embed_url = ""
+        iframe_src = re.search(r"<iframe\b[^>]*\bsrc=[\"']([^\"']+)", str(payload.get("html") or ""), re.I)
+        if iframe_src:
+            candidate = html_lib.unescape(iframe_src.group(1))
+            parsed_embed = urlparse(candidate)
+            if parsed_embed.scheme == "https" and parsed_embed.hostname == "open.spotify.com" and parsed_embed.path.startswith("/embed/"):
+                embed_url = candidate
+        title = str(payload.get("title") or "Spotify")[:300]
+        author = str(payload.get("author_name") or "")[:180]
+        thumbnail = str(payload.get("thumbnail_url") or "")
+        description = "Metadata katalog dari Spotify oEmbed. Pemutaran tersedia melalui pemutar resmi Spotify bila disediakan."
+        preview_url = None
+    else:
+        final_url, page = _fetch_apple_music_page(url)
+        meta = _music_page_metadata(page)
+        try:
+            item = _apple_music_lookup(final_url)
+        except Exception:
+            item = None
+        title = str((item or {}).get("trackName") or meta.get("title") or "Apple Music")[:300]
+        author = str((item or {}).get("artistName") or meta.get("author") or "")[:180]
+        thumbnail = str((item or {}).get("artworkUrl600") or (item or {}).get("artworkUrl100") or meta.get("thumbnail") or "")
+        preview_url = str((item or {}).get("previewUrl") or "")
+        if preview_url and (urlparse(preview_url).scheme != "https" or not _host_matches(urlparse(preview_url).hostname or "", {"itunes.apple.com"})):
+            preview_url = ""
+        description = "Metadata katalog Apple Music. Pratinjau resmi ditampilkan bila Apple menyediakannya; file lagu penuh tidak diambil dari katalog."
+    return {
+        "success": True, "status": "ready", "service": platform,
+        "title": title, "author": author or None, "thumbnail": thumbnail or None,
+        "duration": None, "previewUrl": None,
+        "directUrls": {"audio": preview_url or None},
+        "videoOptions": [], "audioOptions": [], "mediaItems": [], "photoItems": [],
+        "mediaCounts": {"total": 0, "photos": 0, "videos": 0, "audios": 0},
+        "galleryAvailable": False, "downloadAvailable": False,
+        "downloadUnavailable": True, "previewOnly": bool(preview_url),
+        "sourceUrl": url, "description": description,
+        "embedUrl": embed_url if platform == "spotify" else None,
+    }
+
+
 def _inspect_payload(url: str, platform: str) -> dict:
+    if platform in MUSIC_LINK_PLATFORMS:
+        return _inspect_music_link(url, platform)
     info: dict | None = None
     extraction_error: Exception | None = None
     try:
@@ -4921,7 +5093,7 @@ def server_info(request: Request):
     if SERVICE_ROLE != "social":
         features.append("youtube-po-token-provider")
     if SERVICE_ROLE != "youtube":
-        features += ["mixed-media-gallery", "single-media-actions", "multi-media-selection", "mixed-media-zip-download", "threads-public-photo-video-gallery", "audio-video-mux-preservation", "multi-format-per-media-type", "single-video-audio-extraction", "carousel-audio-mode", "pinterest-photo-video-resolver", "reddit-public-html-fallback", "tiktok-video-only-preview", "x-single-video-audio"]
+        features += ["mixed-media-gallery", "single-media-actions", "multi-media-selection", "mixed-media-zip-download", "threads-public-photo-video-gallery", "audio-video-mux-preservation", "multi-format-per-media-type", "single-video-audio-extraction", "carousel-audio-mode", "pinterest-photo-video-resolver", "reddit-public-html-fallback", "tiktok-video-only-preview", "x-single-video-audio", "spotify-oembed-metadata", "apple-music-catalog-metadata", "apple-music-official-preview"]
     features.append("temporary-tunnel")
     return {
         "cobalt": {
@@ -5142,6 +5314,7 @@ def health():
         "galleryPlatforms": sorted(GALLERY_PLATFORMS | {"threads"}),
         "threadsMediaResolver": "public-page-json-exact-shortcode-final-redirect-mixed-carousel",
         "threadsPhotoResolver": "public-page-json",
+        "musicLinkMetadata": {"spotify": "official-oembed-no-direct-audio-download", "appleMusic": "public-catalog-metadata-optional-preview-no-drm-bypass"},
         "instagramMediaResolver": "gallery-dl+logged-out-graphql+page-json-photo-video",
         "instagramPhotoResolver": "gallery-dl+logged-out-graphql+page-json",
         "facebookPhotoResolver": "gallery-dl+og-image+post-scoped-json",
@@ -5149,7 +5322,8 @@ def health():
         "socialPublicFallbackAvailable": HAS_CURL_CFFI,
         "instagramPublicFallbackAvailable": HAS_CURL_CFFI,
         "pinterestMediaResolver": "gallery-dl+yt-dlp+pin-resource+embedded-redux+pinimg-direct",
-        "redditPublicMediaResolver": "gallery-dl+anonymous-page-html+shreddit-player+post-json+reddit-cdn",
+        "redditPublicMediaResolver": "gallery-dl+anonymous-page-html+old-reddit-html-best-effort+shreddit-player+post-json-best-effort+reddit-cdn",
+        "redditAnonymousAccessPolicy": "no login/cookie bypass; Reddit may restrict anonymous JSON and HTML access",
         "redditPublicDiagnostics": dict(REDDIT_PUBLIC_DIAGNOSTICS),
         "tiktokVideoOnlyPreview": True,
         "singleVideoAudioExtraction": True,
@@ -5342,6 +5516,8 @@ def download_gallery(payload: dict, request: Request):
         if error:
             return error
         url, platform = normalised
+        if platform in MUSIC_LINK_PLATFORMS:
+            return _error("error.api.gallery.music_metadata_only", "Tautan katalog musik hanya menyediakan metadata dan pratinjau yang diizinkan; bukan file unduhan katalog.", 400, platform)
         if platform not in ALL_SERVICES:
             return _error("error.api.gallery.unsupported", "Platform ini belum memiliki extractor galeri campuran Petik.", 400, platform)
         raw_indices = payload.get("indices")
@@ -5476,6 +5652,8 @@ def download_media(payload: dict, request: Request):
         if error:
             return error
         url, platform = normalised
+        if platform in MUSIC_LINK_PLATFORMS:
+            return _error("error.api.music.metadata_only", "Petik hanya menampilkan metadata dan pratinjau resmi untuk tautan katalog ini; file penuh tidak tersedia untuk diunduh.", 400, platform)
         mode = "audio" if payload.get("mode") == "audio" else "video"
         if mode == "audio" and platform == "soundcloud":
             mode = "audio"
@@ -5553,9 +5731,23 @@ def download_file(token: str, request: Request):
         return _expired_file_response(request, "Berkas sudah kedaluwarsa.", 410)
     suffix = path.suffix.lower()
     media_type = "audio/mpeg" if suffix == ".mp3" else "video/mp4" if suffix in {".mp4", ".m4v"} else "application/zip" if suffix == ".zip" else "image/jpeg" if suffix in {".jpg", ".jpeg"} else "image/png" if suffix == ".png" else "application/octet-stream"
+    # Explicit attachment header is important for cross-origin links on iOS:
+    # the HTML download attribute may be ignored for a different origin, while
+    # Content-Disposition remains the browser's authoritative download signal.
+    safe_name = re.sub(r'[\\/\r\n";]+', "_", str(filename or path.name)).strip(" .") or path.name
+    ascii_name = safe_name.encode("ascii", "ignore").decode("ascii") or "petik-media"
+    quoted_ascii = ascii_name.replace("\\", "_").replace('"', "_")
+    encoded_name = urllib.parse.quote(safe_name, safe="")
+    disposition = "attachment; filename=\"" + quoted_ascii + "\"; filename*=UTF-8''" + encoded_name
     return FileResponse(
         path,
         media_type=media_type,
-        filename=filename,
-        headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"},
+        filename=None,
+        headers={
+            "Content-Disposition": disposition,
+            "Cache-Control": "private, no-store, max-age=0",
+            "X-Content-Type-Options": "nosniff",
+            "Pragma": "no-cache",
+        },
+        content_disposition_type="attachment",
     )
