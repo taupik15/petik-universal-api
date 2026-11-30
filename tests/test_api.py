@@ -37,6 +37,8 @@ def reset_youtube_transient_state():
     with api.state_lock:
         api.YOUTUBE_INFO_CACHE.clear()
         api.youtube_client_cache.clear()
+        api.rate_events.clear()
+        api.preview_rate_events.clear()
     yield
 
 
@@ -61,7 +63,7 @@ def test_health_endpoint_and_version():
     response = client.get("/health")
     assert response.status_code == 200
     assert response.json()["status"] == "healthy"
-    assert response.json()["version"] == "1.25.0"
+    assert response.json()["version"] == "1.26.0"
     assert "javascriptRuntime" in response.json()
     assert response.json()["youtubePoTokenProvider"] == "bgutil-http"
     assert isinstance(response.json()["youtubePoTokenProviderReady"], bool)
@@ -1102,7 +1104,7 @@ def test_instagram_public_fallback_uses_anonymous_graphql_session(monkeypatch):
 
 def test_health_reports_gallery_and_public_fallback_capabilities():
     body = client.get("/health").json()
-    assert body["version"] == "1.25.0"
+    assert body["version"] == "1.26.0"
     assert body["youtubeClientFallbacks"] in (
         ["tv_samsung", "visionos", "web", "web_embedded"],
         ["tv_samsung", "visionos", "web", "mweb", "web_embedded"],
@@ -1824,7 +1826,7 @@ def test_bgutil_provider_status_rejects_version_mismatch(monkeypatch):
 
 def test_health_exposes_v111_youtube_diagnostics_without_sensitive_fields():
     payload = client.get("/health").json()
-    assert payload["version"] == "1.25.0"
+    assert payload["version"] == "1.26.0"
     assert "youtubePoTokenTelemetryAvailable" in payload
     assert payload["youtubeForceIPv4"] is True
     assert payload["youtubeWpc"]["runtimeEnabled"] is False
@@ -3356,6 +3358,150 @@ def test_reddit_public_fallback_used_when_gallery_and_ytdlp_do_not_supply_media(
     assert items[0]["type"] == "video"
 
 
+def test_pinterest_pin_resource_photo_selects_largest_safe_original():
+    data = {
+        "id": "123456",
+        "images": {
+            "236x": {"url": "https://i.pinimg.com/236x/aa/bb/photo.jpg", "width": 236, "height": 236},
+            "736x": {"url": "https://i.pinimg.com/736x/aa/bb/photo.jpg", "width": 736, "height": 736},
+            "orig": {"url": "https://i.pinimg.com/originals/aa/bb/photo.jpg", "width": 1600, "height": 2000},
+        },
+    }
+    items = api._pinterest_pin_data_items(data, "https://www.pinterest.com/pin/123456/")
+    assert len(items) == 1
+    assert items[0]["type"] == "photo"
+    assert items[0]["url"].endswith("/originals/aa/bb/photo.jpg")
+
+
+def test_pinterest_pin_data_does_not_expose_video_thumbnail_as_photo():
+    data = {
+        "id": "123456",
+        "images": {"orig": {"url": "https://i.pinimg.com/originals/a/b/thumb.jpg", "width": 1200, "height": 800}},
+        "videos": {"video_list": {"V_720P": {"url": "https://v.pinimg.com/videos/mc/example.mp4", "height": 720}}},
+    }
+    items = api._pinterest_pin_data_items(data, "https://www.pinterest.com/pin/123456/")
+    assert len(items) == 1
+    assert items[0]["type"] == "video"
+    assert items[0]["downloadUrl"].endswith("/pin/123456/")
+
+
+def test_pinterest_pin_resource_video_overrides_thumbnail_only_ytdlp_info(monkeypatch):
+    monkeypatch.setattr(api, "_gallery_list_media", lambda _url, _platform: [])
+    monkeypatch.setattr(api, "_pinterest_public_pin_metadata", lambda _url: (
+        "https://www.pinterest.com/pin/123456/",
+        {"id": "123456", "images": {"orig": {"url": "https://i.pinimg.com/originals/a/b/poster.jpg", "width": 1200, "height": 800}},
+         "videos": {"video_list": {"V_720P": {"url": "https://v.pinimg.com/videos/mc/clip.mp4", "height": 720}}}},
+        "pin_resource",
+    ))
+    items = api._pinterest_media_items("https://www.pinterest.com/pin/123456/", {
+        "id": "123456", "ext": "jpg", "thumbnail": "https://i.pinimg.com/736x/a/b/poster.jpg",
+    })
+    assert len(items) == 1 and items[0]["type"] == "video"
+
+
+def test_pinterest_resolver_runs_when_ytdlp_returns_no_info(monkeypatch):
+    monkeypatch.setattr(api, "_gallery_list_media", lambda _url, _platform: [])
+    monkeypatch.setattr(api, "_pinterest_public_pin_metadata", lambda _url: (
+        "https://www.pinterest.com/pin/123456/",
+        {"id": "123456", "images": {"orig": {"url": "https://i.pinimg.com/originals/a/b/photo.jpg", "width": 1200, "height": 900}}},
+        "pin_resource",
+    ))
+    items = api._pinterest_media_items("https://www.pinterest.com/pin/123456/", None)
+    assert len(items) == 1 and items[0]["type"] == "photo"
+    assert items[0]["url"].endswith("/originals/a/b/photo.jpg")
+
+
+def test_pinterest_pin_resource_endpoint_is_used_before_page_fetch(monkeypatch):
+    calls = []
+    class Response:
+        status_code = 200
+        headers = {"content-type": "application/json"}
+        text = ""
+        def json(self):
+            return {"resource_response": {"data": {"id": "123456", "images": {
+                "orig": {"url": "https://i.pinimg.com/originals/a/b/photo.jpg", "width": 1600, "height": 1200}
+            }}}}
+    class FakeClient:
+        def __init__(self, **_kwargs): pass
+        def get(self, target, **kwargs):
+            calls.append((target, kwargs))
+            return Response()
+        def close(self): pass
+    monkeypatch.setattr(api, "HAS_CURL_CFFI", False)
+    monkeypatch.setattr(api.httpx, "Client", FakeClient)
+    page, data, source = api._pinterest_public_pin_metadata("https://www.pinterest.com/pin/123456/")
+    assert page.endswith("/pin/123456/")
+    assert source == "pin_resource"
+    assert data["id"] == "123456"
+    assert len(calls) == 1 and "PinResource/get" in calls[0][0]
+    assert calls[0][1]["params"]["data"]
+
+
+def test_pinterest_embedded_redux_state_is_used_when_pin_resource_is_blocked(monkeypatch):
+    pin = {"id": "123456", "images": {"orig": {"url": "https://i.pinimg.com/originals/a/b/photo.jpg", "width": 1600, "height": 1200}}}
+    html = '<script id="__PWS_INITIAL_PROPS__" type="application/json">' + json.dumps({
+        "initialReduxState": {"pins": {"123456": pin}}
+    }) + '</script>'
+    calls = []
+    class Response:
+        headers = {"content-type": "text/html"}
+        def __init__(self, status, text="", payload=None):
+            self.status_code, self.text, self.payload = status, text, payload
+        def json(self): return self.payload
+    class FakeClient:
+        def __init__(self, **_kwargs): pass
+        def get(self, target, **kwargs):
+            calls.append(target)
+            if "PinResource/get" in target:
+                return Response(403)
+            return Response(200, html)
+        def close(self): pass
+    monkeypatch.setattr(api, "HAS_CURL_CFFI", False)
+    monkeypatch.setattr(api.httpx, "Client", FakeClient)
+    page, data, source = api._pinterest_public_pin_metadata("https://www.pinterest.com/pin/123456/")
+    assert source == "embedded_pin_state"
+    assert data["images"]["orig"]["url"].endswith("photo.jpg")
+    assert len(calls) == 2
+
+
+def test_pinterest_pin_data_rejects_non_pinimg_media_host():
+    data = {"id": "123456", "images": {"orig": {"url": "https://evil.example/photo.jpg", "width": 2000, "height": 2000}}}
+    assert api._pinterest_pin_data_items(data, "https://www.pinterest.com/pin/123456/") == []
+
+
+def test_reddit_shreddit_player_html_extracts_hls_video_without_thumbnail():
+    html = '''<html><body>
+      <shreddit-player src="https://v.redd.it/abc/HLSPlaylist.m3u8?token=fixture" poster="https://preview.redd.it/thumb.jpg"></shreddit-player>
+    </body></html>'''
+    items = api._reddit_public_media_items_from_html(html, "https://www.reddit.com/r/videos/comments/abc/title/")
+    assert len(items) == 1
+    assert items[0]["type"] == "video"
+    assert "HLSPlaylist.m3u8" in items[0]["url"]
+
+
+def test_reddit_json_fallback_parser_extracts_video_and_not_preview_photo():
+    post = {
+        "secure_media": {"reddit_video": {"fallback_url": "https://v.redd.it/abc/DASH_720.mp4?source=fallback"}},
+        "preview": {"images": [{"source": {"url": "https://preview.redd.it/thumb.jpg", "width": 1280, "height": 720}}]},
+    }
+    items = api._reddit_json_media_items_from_data(post)
+    assert len(items) == 1
+    assert items[0]["type"] == "video"
+    assert items[0]["url"].startswith("https://v.redd.it/")
+
+
+def test_reddit_json_fallback_parser_extracts_ordered_gallery_photos():
+    post = {
+        "gallery_data": {"items": [{"media_id": "a"}, {"media_id": "b"}]},
+        "media_metadata": {
+            "a": {"s": {"u": "https://i.redd.it/a.jpg"}},
+            "b": {"s": {"u": "https://i.redd.it/b.jpg"}},
+        },
+    }
+    items = api._reddit_json_media_items_from_data(post)
+    assert [item["url"] for item in items] == ["https://i.redd.it/a.jpg", "https://i.redd.it/b.jpg"]
+
+
 def test_tiktok_preview_allows_a_video_only_stream_but_other_platforms_keep_guard():
     info = {"formats": [{
         "url": "https://cdn.example/video-only.mp4", "ext": "mp4", "height": 720,
@@ -3402,9 +3548,10 @@ def test_single_video_audio_download_extracts_track_when_ytdlp_returns_muxed_vid
 
 def test_health_reports_x_tiktok_reddit_and_pinterest_resolvers():
     body = client.get("/health").json()
-    assert body["version"] == "1.25.0"
-    assert body["pinterestMediaResolver"] == "gallery-dl+yt-dlp-typed-pinimg-direct"
-    assert body["redditPublicMediaResolver"] == "gallery-dl+anonymous-page-html+reddit-cdn"
+    assert body["version"] == "1.26.0"
+    assert body["pinterestMediaResolver"] == "gallery-dl+yt-dlp+pin-resource+embedded-redux+pinimg-direct"
+    assert body["redditPublicMediaResolver"] == "gallery-dl+anonymous-page-html+shreddit-player+post-json+reddit-cdn"
+    assert body["redditPublicDiagnostics"]["lastOutcome"] in {"not-run", "page_received", "no_media"}
     assert body["tiktokVideoOnlyPreview"] is True
     assert body["singleVideoAudioExtraction"] is True
     assert body["carouselAudioMode"] is True
