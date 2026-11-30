@@ -41,7 +41,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from yt_dlp import YoutubeDL
 
-APP_VERSION = "1.30.0"
+APP_VERSION = "1.31.0"
 MAX_GALLERY_ITEMS = max(1, min(30, int(os.getenv("MAX_GALLERY_ITEMS", "20"))))
 MAX_GALLERY_SOURCE_ITEMS = MAX_GALLERY_ITEMS * 2  # Mixed carousels can contain video entries between photos.
 MAX_GALLERY_FILE_BYTES = int(os.getenv("MAX_GALLERY_FILE_MB", "20")) * 1024 * 1024
@@ -208,10 +208,18 @@ def _set_reddit_public_diagnostics(**values) -> None:
 # "default" delegates that set to yt-dlp so it can evolve with upstream releases.
 # mweb remains an explicit PO-token route when BgUtils/WPC is ready.
 YOUTUBE_CLIENTS_WITH_PROVIDER = ("mweb",)
-YOUTUBE_CLIENT_FALLBACKS = ("tv_samsung", "visionos", "web", "mweb", "web_embedded")
+# v1.31: deliberate, small chain instead of blind cycling through five clients.
+# mweb first (the PO-Token workflow; dropped automatically when no provider is
+# ready), then web_safari, then tv_samsung (anonymous yt-dlp default). visionos,
+# web and web_embedded stay reachable only through YOUTUBE_EXTRA_CLIENTS because
+# they failed with the same bot_check and web_embedded cannot serve every video.
+YOUTUBE_CLIENT_FALLBACKS = ("mweb", "web_safari", "tv_samsung")
 YOUTUBE_EXTRA_CLIENT_ALLOWLIST = {
-    "tv_samsung", "visionos", "ios_producer", "web_safari", "tv_downgraded", "tv_simply"
+    "tv_samsung", "visionos", "ios_producer", "web_safari", "tv_downgraded", "tv_simply",
+    "web", "web_embedded",
 }
+# Stop client cycling after this many consecutive bot_check results from distinct clients.
+YOUTUBE_BOTCHECK_CLIENT_LIMIT = int(os.getenv("YOUTUBE_BOTCHECK_CLIENT_LIMIT", "3") or 3)
 def _bounded_env_float(name: str, default: float, minimum: float, maximum: float) -> float:
     try:
         value = float(os.getenv(name, str(default)))
@@ -576,9 +584,19 @@ YOUTUBE_DIAGNOSTICS = {
     "updatedAt": None,
 }
 youtube_client_cache: dict[str, tuple[str, float]] = {}
-# Only one YouTube extraction/download may run at a time per API process. This
-# makes the local BgUtils counter delta attributable to one attempt.
-YOUTUBE_ATTEMPT_LOCK = threading.Lock()
+# v1.31: the old single YOUTUBE_ATTEMPT_LOCK was held for the whole extraction *and*
+# download, which serialised YouTube downloads to one at a time and made inspections
+# wait behind them. Now: PACING_LOCK only covers the short cooldown/spacing gate,
+# INSPECT_LOCK serialises inspections among themselves and is never taken by downloads.
+YOUTUBE_PACING_LOCK = threading.Lock()
+YOUTUBE_INSPECT_LOCK = threading.Lock()
+YOUTUBE_ATTEMPT_LOCK = YOUTUBE_INSPECT_LOCK  # backward-compatible alias
+YOUTUBE_JOBS_LOCK = threading.Lock()
+YOUTUBE_ACTIVE_JOBS: dict[str, dict] = {}
+YOUTUBE_JOB_COUNTERS = {"started": 0, "succeeded": 0, "failed": 0}
+YOUTUBE_JOB_STALE_SECONDS = max(300, int(os.getenv("YOUTUBE_JOB_STALE_SECONDS", "3600") or 3600))
+YOUTUBE_TOKEN_RECOVERY_MAX = max(0, min(2, int(os.getenv("YOUTUBE_TOKEN_RECOVERY_MAX", "1") or 0)))
+YOUTUBE_TOKEN_RECOVERY = {"attempts": 0, "succeeded": 0, "failed": 0, "unsupported": False, "lastOutcome": None}
 YOUTUBE_COOKIE_LOCK = threading.Lock()
 YOUTUBE_COOKIE_PATH = TEMP_ROOT / "youtube-cookies.txt"
 
@@ -889,6 +907,11 @@ def _youtube_error_code(message: str) -> str:
     lowered = str(message or "").lower()
     if "sign in to confirm" in lowered or "confirm you're not a bot" in lowered or "confirm you’re not a bot" in lowered:
         return "bot_check"
+    if any(term in lowered for term in (
+        "n challenge", "nsig extraction failed", "challenge solving failed", "unable to solve",
+        "js challenge", "javascript challenge", "jsc provider", "no js runtime", "js runtime",
+    )):
+        return "js_challenge"
     if "po token" in lowered or "bgutil" in lowered or "botguard" in lowered:
         return "po_token"
     http_status = _youtube_http_status(message)
@@ -1092,7 +1115,7 @@ def _youtube_error_priority(code: str | None) -> int:
     return {
         None: 0, "extractor_error": 1, "timeout": 2, "http_5xx": 3,
         "no_downloadable_formats": 4, "no_hls_formats": 4, "http_403": 5,
-        "po_token": 7, "login_required": 8, "bot_check": 9, "http_429": 10,
+        "js_challenge": 6, "po_token": 7, "login_required": 8, "bot_check": 9, "http_429": 10,
     }.get(code, 2)
 
 
@@ -1136,6 +1159,10 @@ def _classify_youtube_stage(message: str) -> str | None:
         return "provider_discovery"
     if "generating a" in value and "po token" in value:
         return "po_token_generation"
+    if any(term in value for term in ("n challenge", "js challenge", "javascript challenge", "challenge solving")):
+        return "js_challenge"
+    if value.startswith("[download]") or "downloading fragment" in value or "[hlsnative]" in value:
+        return "gvs_media_download"
     if "downloading" in value and "player api json" in value:
         return "innertube_player_api"
     if "downloading" in value and "client config" in value:
@@ -1194,6 +1221,9 @@ class _YtDlpDiagnosticLogger:
     def _error(self, message: str, *, level: str) -> None:
         value = str(message or "")
         stage = _classify_youtube_stage(value)
+        # A 403/5xx that follows media-download output belongs to the GVS stage; keep it.
+        if stage in {"http_403", "http_5xx"} and self.last_stage == "gvs_media_download":
+            stage = None
         if stage:
             self._stage(stage)
         code = _youtube_error_code(value)
@@ -1263,6 +1293,164 @@ class _YtDlpDiagnosticLogger:
 
     def error(self, message):
         self._error(str(message or ""), level="error")
+
+
+@contextmanager
+def _youtube_job(kind: str):
+    """Track an in-flight YouTube job (no URL/token stored). Always unregisters."""
+    job_id = secrets.token_hex(3)
+    with YOUTUBE_JOBS_LOCK:
+        YOUTUBE_ACTIVE_JOBS[job_id] = {"kind": kind, "startedMonotonic": time.monotonic()}
+        YOUTUBE_JOB_COUNTERS["started"] += 1
+    ok = False
+    try:
+        yield job_id
+        ok = True
+    finally:
+        with YOUTUBE_JOBS_LOCK:
+            YOUTUBE_ACTIVE_JOBS.pop(job_id, None)
+            YOUTUBE_JOB_COUNTERS["succeeded" if ok else "failed"] += 1
+
+
+def _youtube_jobs_snapshot() -> dict:
+    now = time.monotonic()
+    with YOUTUBE_JOBS_LOCK:
+        jobs = [
+            {"id": key, "kind": value["kind"], "ageSeconds": int(now - value["startedMonotonic"]),
+             "possiblyStale": (now - value["startedMonotonic"]) > YOUTUBE_JOB_STALE_SECONDS}
+            for key, value in YOUTUBE_ACTIVE_JOBS.items()
+        ]
+        counters = dict(YOUTUBE_JOB_COUNTERS)
+    return {"active": len(jobs), "jobs": jobs, "counters": counters,
+            "staleAfterSeconds": YOUTUBE_JOB_STALE_SECONDS,
+            "note": "Slot dilepas di blok finally; job hanya ditandai possiblyStale, tidak pernah dihapus paksa."}
+
+
+def _youtube_botcheck_exhausted(codes: list[str]) -> bool:
+    """True when the trailing run of failures is all bot_check and reached the limit."""
+    limit = max(1, YOUTUBE_BOTCHECK_CLIENT_LIMIT)
+    if len(codes) < limit:
+        return False
+    return all(code == "bot_check" for code in codes[-limit:])
+
+
+def _youtube_is_gvs_403(code: str | None, stage: str | None) -> bool:
+    return code == "http_403" and stage == "gvs_media_download"
+
+
+def _bgutil_invalidate_tokens() -> str:
+    """Ask BgUtils to drop cached tokens. Returns ok | unsupported | failed.
+
+    The endpoint is not part of any stable contract, so it is guarded: a 404/405
+    marks it unsupported for the life of the process and it is never retried.
+    """
+    with YOUTUBE_JOBS_LOCK:
+        if YOUTUBE_TOKEN_RECOVERY["unsupported"]:
+            return "unsupported"
+        YOUTUBE_TOKEN_RECOVERY["attempts"] += 1
+    base_url = (os.getenv("BGUTIL_POT_PROVIDER_URL") or BGUTIL_PROVIDER_DEFAULT_URL).strip().rstrip("/")
+    outcome = "failed"
+    try:
+        request = urllib.request.Request(f"{base_url}/invalidate_caches", data=b"", method="POST",
+                                         headers={"User-Agent": "Petik-Recovery/1.31"})
+        with urllib.request.urlopen(request, timeout=3) as response:
+            outcome = "ok" if 200 <= response.status < 300 else "failed"
+    except urllib.error.HTTPError as exc:
+        outcome = "unsupported" if exc.code in {404, 405, 501} else "failed"
+    except Exception:
+        outcome = "failed"
+    with YOUTUBE_JOBS_LOCK:
+        if outcome == "ok":
+            YOUTUBE_TOKEN_RECOVERY["succeeded"] += 1
+        elif outcome == "unsupported":
+            YOUTUBE_TOKEN_RECOVERY["unsupported"] = True
+        else:
+            YOUTUBE_TOKEN_RECOVERY["failed"] += 1
+        YOUTUBE_TOKEN_RECOVERY["lastOutcome"] = outcome
+    return outcome
+
+
+_RUNTIME_STATUS_CACHE: dict = {"at": 0.0, "value": None}
+
+
+def _first_line_of(command: list[str]) -> str | None:
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, timeout=4, check=False)
+        text = (result.stdout or result.stderr or "").strip().splitlines()
+        return text[0][:120] if text else None
+    except Exception:
+        return None
+
+
+def _runtime_dependency_status(force: bool = False) -> dict:
+    """Versions/availability as seen by THIS running process (cached 120 s, no secrets)."""
+    now = time.monotonic()
+    if not force and _RUNTIME_STATUS_CACHE["value"] and now - _RUNTIME_STATUS_CACHE["at"] < 120:
+        return _RUNTIME_STATUS_CACHE["value"]
+
+    def pkg(name: str) -> str | None:
+        try:
+            from importlib.metadata import version as package_version
+            return package_version(name)
+        except Exception:
+            return None
+
+    deno_path = shutil.which("deno")
+    ffmpeg_path = shutil.which("ffmpeg")
+    ffprobe_path = shutil.which("ffprobe")
+    plugin_registered = False
+    try:
+        import importlib.util as importlib_util
+        plugin_registered = bool(importlib_util.find_spec("yt_dlp_plugins"))
+    except Exception:
+        plugin_registered = False
+    value = {
+        "python": ".".join(map(str, __import__("sys").version_info[:3])),
+        "ytDlp": _ytdlp_version(),
+        "ytDlpEjs": pkg("yt-dlp-ejs"),
+        "jsRuntime": {"name": "deno", "found": bool(deno_path),
+                      "version": _first_line_of([deno_path, "--version"]) if deno_path else None,
+                      "passedToYtDlp": bool(deno_path)},
+        "ffmpeg": {"found": bool(ffmpeg_path), "version": _first_line_of([ffmpeg_path, "-version"]) if ffmpeg_path else None},
+        "ffprobe": {"found": bool(ffprobe_path)},
+        "bgutilPlugin": {"version": pkg("bgutil-ytdlp-pot-provider"), "pluginNamespaceFound": plugin_registered},
+        "note": "Versi dibaca dari proses API yang sedang berjalan, bukan dari lingkungan build.",
+    }
+    _RUNTIME_STATUS_CACHE.update({"at": now, "value": value})
+    return value
+
+
+def _warp_pool_states() -> dict:
+    """configured vs registered vs connected vs usable vs cooling-down (no IPs/secrets)."""
+    import socket
+    pool = _youtube_proxy_pool()
+    now = time.monotonic()
+    try:
+        configured = int(os.getenv("WARP_POOL_SIZE", "2") or 2) if os.getenv("YOUTUBE_WARP_ENABLED", "0") == "1" else 0
+    except ValueError:
+        configured = 0
+    slots = []
+    for item in pool:
+        parsed = urlparse(item)
+        connected = False
+        if (parsed.hostname or "") in {"127.0.0.1", "localhost"} and parsed.port:
+            try:
+                with socket.create_connection((parsed.hostname, parsed.port), timeout=0.3):
+                    connected = True
+            except OSError:
+                connected = False
+        with YOUTUBE_PROXY_LOCK:
+            cooling = max(0, int(round(YOUTUBE_PROXY_BURNED.get(item, 0.0) - now)))
+        slots.append({"port": parsed.port, "connected": connected, "coolingSeconds": cooling,
+                      "usable": connected and cooling <= 0})
+    return {
+        "configuredSlots": configured, "registeredSlots": len(pool),
+        "connectedSlots": sum(1 for x in slots if x["connected"]),
+        "usableSlots": sum(1 for x in slots if x["usable"]),
+        "coolingDownSlots": sum(1 for x in slots if x["coolingSeconds"] > 0),
+        "slots": slots,
+        "connectedMeans": "listener SOCKS lokal menerima koneksi; belum membuktikan tunnel sampai ke Cloudflare/YouTube",
+    }
 
 
 def _youtube_provider_status() -> dict:
@@ -1428,7 +1616,12 @@ def _youtube_client_candidates(
 ) -> list[str]:
     candidates = list(YOUTUBE_CLIENT_FALLBACKS)
     if not (provider_ready or wpc_ready) and "mweb" in candidates:
-        candidates.remove("mweb")
+        # Without a PO Token provider mweb is pointless; try the anonymous
+        # default (tv_samsung) before web_safari.
+        candidates = [item for item in candidates if item != "mweb"]
+        if "tv_samsung" in candidates and "web_safari" in candidates:
+            candidates.remove("tv_samsung")
+            candidates.insert(candidates.index("web_safari"), "tv_samsung")
     for extra in _youtube_extra_clients():
         if extra not in candidates:
             candidates.append(extra)
@@ -1475,7 +1668,7 @@ def _youtube_should_fallback(exc: Exception | str) -> bool:
         "403: forbidden", "no formats", "no video formats",
         "requested format is not available", "no downloadable formats", "no playable formats", "sabr", "hls", "m3u8",
         "tidak mengembalikan format", "format yang dapat diunduh", "format non-hls", "berkas media tidak terbentuk",
-        "not embeddable", "embedding disabled", "video unavailable", "this video is not available",
+        "n challenge", "challenge solving failed", "js challenge", "not embeddable", "embedding disabled", "video unavailable", "this video is not available",
     ))
 
 
@@ -1580,12 +1773,13 @@ def _extract_info(url: str) -> dict:
     if platform != "youtube":
         return _extract_info_impl(url)
     try:
-        with YOUTUBE_ATTEMPT_LOCK:
+        with YOUTUBE_INSPECT_LOCK, _youtube_job("inspect"):
             cached = _get_cached_youtube_info(url)
             if cached is not None:
                 _update_youtube_diagnostics(infoCacheHit=True, lastOutcome="cache-hit", lastStage="inspect_cache")
                 return cached
-            _youtube_request_gate()
+            with YOUTUBE_PACING_LOCK:
+                _youtube_request_gate()
             _log_memory("inspect-start")
             used = {}
 
@@ -1631,6 +1825,7 @@ def _extract_info_impl(url: str) -> dict:
         last_exception = None
         previous_client = None
         previous_error_code = None
+        failure_codes: list[str] = []
         for index, client in enumerate(clients):
             if client == "web_safari_hls" and _youtube_should_skip_hls_retry(previous_client, previous_error_code):
                 continue
@@ -1669,7 +1864,11 @@ def _extract_info_impl(url: str) -> dict:
                     _activate_youtube_cooldown(client, stage or "http_429")
                 previous_client, previous_error_code = client, code
                 failures.append(f"{client}:{code}")
+                failure_codes.append(code)
                 _record_youtube_attempt(client, "failed", code, stage=stage)
+                if _youtube_botcheck_exhausted(failure_codes):
+                    _update_youtube_diagnostics(fallbackStopReason="botcheck_limit_reached")
+                    break
                 if is_rate_limited or index >= len(clients) - 1 or not _youtube_should_fallback(exc):
                     break
                 _youtube_fallback_pause()
@@ -4919,6 +5118,8 @@ def _download_media_impl(url: str, mode: str, quality: str, reuse_info: dict | N
     last_error = None
     previous_client = None
     previous_error_code = None
+    failure_codes: list[str] = []
+    recoveries_used = 0
     for index, client in enumerate(clients):
         if client == "web_safari_hls" and _youtube_should_skip_hls_retry(previous_client, previous_error_code):
             continue
@@ -5022,9 +5223,23 @@ def _download_media_impl(url: str, mode: str, quality: str, reuse_info: dict | N
                 _activate_youtube_cooldown(str(client), stage or "http_429")
                 last_error = RuntimeError(f"YouTube HTTP Error 429: permintaan dari server Petik dibatasi sementara. Detail extractor: {str(exc)[:180]}")
             previous_client, previous_error_code = str(client), code
+            failure_codes.append(code)
             _record_youtube_attempt(str(client), "download-failed", code, stage=stage)
+            # Bounded token recovery: only for a GVS 403 after a token was actually handed over.
+            if (
+                _youtube_is_gvs_403(code, stage) and recoveries_used < YOUTUBE_TOKEN_RECOVERY_MAX
+                and not reuse_attempt
+                and bool(YOUTUBE_DIAGNOSTICS.get("tokenGenerationObserved"))
+            ):
+                recoveries_used += 1
+                if _bgutil_invalidate_tokens() == "ok":
+                    clients.insert(index + 1, client)  # one extra try of the same client
+                    _update_youtube_diagnostics(tokenRecoveryAttemptedThisJob=True)
+                    continue
             if reuse_attempt and not is_rate_limited:
                 continue  # reused info failed (expired URL etc.): extract fresh next
+            if _youtube_botcheck_exhausted(failure_codes):
+                break
             if is_rate_limited or index >= len(clients) - 1 or not _youtube_should_fallback(exc):
                 break
             _youtube_fallback_pause()
@@ -5041,9 +5256,10 @@ def _download_media(url: str, mode: str, quality: str, output_format: str = "ori
     if platform != "youtube":
         return _download_media_impl(url, mode, quality, output_format=output_format, audio_quality=audio_quality)
     try:
-        with YOUTUBE_ATTEMPT_LOCK:
-            followup = _consume_youtube_inspect_cache(url)
-            _youtube_request_gate(allow_recent_inspect_followup=followup)
+        with _youtube_job("download"):
+            with YOUTUBE_PACING_LOCK:
+                followup = _consume_youtube_inspect_cache(url)
+                _youtube_request_gate(allow_recent_inspect_followup=followup)
             _log_memory("download-start")
             reuse = _take_youtube_download_info(url)
             holder = {"info": reuse}
@@ -5073,8 +5289,11 @@ def _error(
     status_code: int = 502,
     service: str | None = None,
     headers: dict[str, str] | None = None,
+    reason: str | None = None,
 ):
     context = {"message": message[:350]}
+    if reason:
+        context["reason"] = reason
     if service:
         context["service"] = service
     return JSONResponse(
@@ -5110,6 +5329,7 @@ def _extract_error(exc: Exception, platform: str):
         "age_restricted", "age restricted", "members only", "video unavailable", "this video is not available",
         "too many requests", "http error 500", "http error 502", "http error 503", "http error 504",
         "login_required",
+        "n challenge", "challenge solving failed", "js challenge",
     )):
         code = "error.api.youtube.restricted"
         # 429 wins over any later bot-check text from the same extraction attempt.
@@ -5123,6 +5343,8 @@ def _extract_error(exc: Exception, platform: str):
             message = "YouTube menolak permintaan publik Petik dengan pemeriksaan anti-bot. Hal ini dapat berkaitan dengan sesi atau reputasi IP server; penyebab pastinya belum dapat dipastikan dari pesan ini saja."
         elif any(term in lowered for term in ("http error 500", "http error 502", "http error 503", "http error 504")):
             message = "Server YouTube sedang mengalami gangguan atau gagal merespons. Coba lagi beberapa saat."
+        elif any(term in lowered for term in ("n challenge", "challenge solving failed", "js challenge")):
+            message = "Penyelesai JavaScript challenge YouTube (Deno/yt-dlp-ejs) gagal. Ini bukan pemeriksaan anti-bot; periksa blok runtime di /health."
         elif "po token" in lowered or "bgutil" in lowered or "botguard" in lowered:
             message = "Proses PO Token YouTube belum berhasil. Periksa diagnostik provider pada endpoint /health dan log Render untuk melihat apakah permintaan token benar-benar dijalankan."
         elif any(term in lowered for term in ("login_required", "age_restricted", "private", "members only", "video unavailable", "this video is not available")):
@@ -5158,6 +5380,7 @@ def _acquire(request: Request, slots=None, busy_message: str | None = None):
             busy_message or "Server sedang memproses unduhan lain. Coba lagi sebentar.",
             429,
             headers={"Retry-After": "5"},
+            reason="queue_full",
         )
     return None
 
@@ -5354,6 +5577,8 @@ def health():
         },
         "downloadLimits": {
             "maxFileMB": MAX_FILE_MB,
+            "maxFileBytes": MAX_FILE_BYTES,
+            "fileLimitUnit": "MiB (1 MB pada label = 1.048.576 byte)",
             "maxDurationSeconds": MAX_DURATION_SECONDS,
             "maxDurationMinutes": MAX_DURATION_SECONDS // 60,
             "maxConcurrentDownloads": MAX_CONCURRENT,
@@ -5405,6 +5630,11 @@ def health():
         "youtubeCookiesConfigured": _youtube_cookie_configured(),
         "youtubeProxy": {"configured": bool(_youtube_proxy_pool()), "kind": _youtube_proxy_kind(), **_youtube_proxy_health()},
         "youtubeWarpRotation": _warp_rotation_status(),
+        "youtubeWarpPool": _warp_pool_states(),
+        "youtubeJobs": _youtube_jobs_snapshot(),
+        "youtubeTokenRecovery": {**YOUTUBE_TOKEN_RECOVERY, "maxPerDownload": YOUTUBE_TOKEN_RECOVERY_MAX},
+        "runtime": _runtime_dependency_status(),
+        "youtubeBotcheckClientLimit": YOUTUBE_BOTCHECK_CLIENT_LIMIT,
         "memory": _memory_snapshot(),
         "youtubeRateControl": _youtube_rate_control_snapshot(),
         "youtubeRequestPolicy": {

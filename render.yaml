@@ -82,6 +82,12 @@ services:
         value: "bgutil"
       - key: BGUTIL_PROVIDER_START_TIMEOUT
         value: "25"
+      - key: YOUTUBE_BOTCHECK_CLIENT_LIMIT
+        value: "3"
+      - key: YOUTUBE_TOKEN_RECOVERY_MAX
+        value: "1"
+      - key: YOUTUBE_JOB_STALE_SECONDS
+        value: "3600"
       - key: MAX_GALLERY_ITEMS
         value: "20"
       - key: MAX_GALLERY_FILE_MB
