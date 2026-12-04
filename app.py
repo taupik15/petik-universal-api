@@ -42,7 +42,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from yt_dlp import YoutubeDL
 
-APP_VERSION = "1.31.4"
+APP_VERSION = "1.31.5"
 MAX_GALLERY_ITEMS = max(1, min(30, int(os.getenv("MAX_GALLERY_ITEMS", "20"))))
 MAX_GALLERY_SOURCE_ITEMS = MAX_GALLERY_ITEMS * 2  # Mixed carousels can contain video entries between photos.
 MAX_GALLERY_FILE_BYTES = int(os.getenv("MAX_GALLERY_FILE_MB", "20")) * 1024 * 1024
@@ -320,6 +320,35 @@ def _take_youtube_download_info(url: str) -> dict | None:
     now = time.monotonic()
     with state_lock:
         cached = YOUTUBE_DOWNLOAD_INFO.get(url)
+    if not cached or cached[1] <= now:
+        return None
+    return copy.deepcopy(cached[0])
+
+
+SOCIAL_INFO_CACHE_TTL_SECONDS = max(0, int(os.getenv("SOCIAL_INFO_CACHE_TTL_SECONDS", "120") or 0))
+SOCIAL_INFO_CACHE: dict[str, tuple[dict, float]] = {}
+
+
+def _remember_social_info(url: str, info: dict) -> None:
+    """Briefly cache inspected metadata for non-YouTube platforms (e.g. Dailymotion)
+    so follow-up /api/download or /api/preview requests reuse it instead of triggering
+    a second extractor hit that can be rate-limited or return empty formats."""
+    if SOCIAL_INFO_CACHE_TTL_SECONDS <= 0 or not isinstance(info, dict):
+        return
+    now = time.monotonic()
+    with state_lock:
+        for key, value in list(SOCIAL_INFO_CACHE.items()):
+            if value[1] <= now:
+                SOCIAL_INFO_CACHE.pop(key, None)
+        SOCIAL_INFO_CACHE[url] = (copy.deepcopy(info), now + SOCIAL_INFO_CACHE_TTL_SECONDS)
+        while len(SOCIAL_INFO_CACHE) > 16:
+            SOCIAL_INFO_CACHE.pop(next(iter(SOCIAL_INFO_CACHE)))
+
+
+def _get_social_info(url: str) -> dict | None:
+    now = time.monotonic()
+    with state_lock:
+        cached = SOCIAL_INFO_CACHE.get(url)
     if not cached or cached[1] <= now:
         return None
     return copy.deepcopy(cached[0])
@@ -1858,7 +1887,13 @@ def _yt_common_options(platform: str | None = None, youtube_client: str | None =
 def _extract_info(url: str) -> dict:
     platform = _normalise_and_validate(url)[1]
     if platform != "youtube":
-        return _extract_info_impl(url)
+        cached = _get_social_info(url)
+        if cached is not None:
+            return cached
+        info = _extract_info_impl(url)
+        if isinstance(info, dict):
+            _remember_social_info(url, info)
+        return info
     try:
         with YOUTUBE_INSPECT_LOCK, _youtube_job("inspect"):
             cached = _get_cached_youtube_info(url)
@@ -5212,7 +5247,7 @@ def _download_media_impl(url: str, mode: str, quality: str, reuse_info: dict | N
             return f"Durasi melebihi batas {MAX_DURATION_SECONDS // 60} menit."
         return None
 
-    clients = [None]
+    clients = ["__reuse__", None] if (platform != "youtube" and reuse_info) else [None]
     if platform == "youtube":
         provider = _youtube_provider_status()
         _refresh_youtube_provider_diagnostics(provider)
@@ -5329,6 +5364,8 @@ def _download_media_impl(url: str, mode: str, quality: str, reuse_info: dict | N
             last_error = exc
             shutil.rmtree(job_dir, ignore_errors=True)
             if platform != "youtube":
+                if reuse_attempt:
+                    continue  # cached inspect info failed (e.g. expired URL); fall back to fresh extract_info
                 raise
             observed_429 = bool(getattr(diagnostic_logger, "http_429_seen", False))
             code = "http_429" if observed_429 else _youtube_error_code(exc)
@@ -5369,7 +5406,8 @@ def _download_media_impl(url: str, mode: str, quality: str, reuse_info: dict | N
 def _download_media(url: str, mode: str, quality: str, output_format: str = "original", audio_quality: str = "best") -> tuple[Path, str, dict]:
     platform = _normalise_and_validate(url)[1]
     if platform != "youtube":
-        return _download_media_impl(url, mode, quality, output_format=output_format, audio_quality=audio_quality)
+        reuse = _get_social_info(url)
+        return _download_media_impl(url, mode, quality, reuse_info=reuse, output_format=output_format, audio_quality=audio_quality)
     try:
         with _youtube_job("download"):
             with YOUTUBE_PACING_LOCK:
