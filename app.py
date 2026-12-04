@@ -42,7 +42,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from yt_dlp import YoutubeDL
 
-APP_VERSION = "1.31.3"
+APP_VERSION = "1.31.4"
 MAX_GALLERY_ITEMS = max(1, min(30, int(os.getenv("MAX_GALLERY_ITEMS", "20"))))
 MAX_GALLERY_SOURCE_ITEMS = MAX_GALLERY_ITEMS * 2  # Mixed carousels can contain video entries between photos.
 MAX_GALLERY_FILE_BYTES = int(os.getenv("MAX_GALLERY_FILE_MB", "20")) * 1024 * 1024
@@ -1796,8 +1796,9 @@ def _yt_common_options(platform: str | None = None, youtube_client: str | None =
     if deno_path:
         options["js_runtimes"] = {"deno": {"path": deno_path}}
 
-    if platform == "web" and HAS_CURL_CFFI:
-        options["extractor_args"] = {"generic": {"impersonate": [""]}}
+    if platform in ("web", "dailymotion") and HAS_CURL_CFFI:
+        if platform == "web":
+            options["extractor_args"] = {"generic": {"impersonate": [""]}}
         try:
             from yt_dlp.networking.impersonate import ImpersonateTarget
             options["impersonate"] = ImpersonateTarget.from_str("chrome")
@@ -2013,13 +2014,34 @@ def _available_options(info: dict, platform: str) -> tuple[list[dict], list[dict
     audio_extensions = {"mp3", "m4a", "aac", "wav", "flac", "ogg", "opus", "weba"}
     image_extensions = {"jpg", "jpeg", "png", "webp", "gif", "avif", "heic"}
     for fmt in formats:
-        if _codec_present(fmt.get("acodec")):
+        fmt_ext = str(fmt.get("ext") or "").lower()
+        fmt_proto = str(fmt.get("protocol") or "").lower()
+        vcodec = fmt.get("vcodec")
+        acodec = fmt.get("acodec")
+        height = fmt.get("height")
+        v_none = _is_none_codec(vcodec)
+        a_none = _is_none_codec(acodec)
+        if _codec_present(acodec) or (not a_none and fmt_ext in audio_extensions):
             has_audio = True
-        if _codec_present(fmt.get("vcodec")):
+        is_video_fmt = (
+            _codec_present(vcodec)
+            or (
+                not v_none
+                and fmt_ext not in image_extensions
+                and fmt_ext not in audio_extensions
+                and (
+                    (isinstance(height, (int, float)) and 0 < height <= 4320)
+                    or fmt_ext in video_extensions
+                    or "m3u8" in fmt_proto
+                )
+            )
+        )
+        if is_video_fmt:
             has_video = True
-            height = fmt.get("height")
             if isinstance(height, (int, float)) and 0 < height <= 4320:
                 heights.add(int(height))
+            if not a_none and (fmt_ext in video_extensions or "m3u8" in fmt_proto):
+                has_audio = True
     # Some social extractors expose a single direct URL instead of a formats array.
     # Infer the media type from its extension only when codec metadata is absent.
     ext = str(info.get("ext") or "").lower()
