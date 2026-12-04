@@ -1153,7 +1153,7 @@ def test_instagram_public_fallback_uses_anonymous_graphql_session(monkeypatch):
 
 def test_health_reports_gallery_and_public_fallback_capabilities():
     body = client.get("/health").json()
-    assert body["version"] == "1.31.2"
+    assert body["version"] == "1.31.3"
     assert body["youtubeClientFallbacks"] in (
         ["tv_samsung", "web_safari"],
         ["mweb", "web_safari", "tv_samsung"],
@@ -3642,7 +3642,7 @@ def test_single_video_audio_download_extracts_track_when_ytdlp_returns_muxed_vid
 
 def test_health_reports_x_tiktok_reddit_and_pinterest_resolvers():
     body = client.get("/health").json()
-    assert body["version"] == "1.31.2"
+    assert body["version"] == "1.31.3"
     assert body["pinterestMediaResolver"] == "gallery-dl+yt-dlp+pin-resource+embedded-redux+pinimg-direct"
     assert body["redditPublicMediaResolver"] == "gallery-dl+anonymous-page-html+old-reddit-html-best-effort+shreddit-player+post-json-best-effort+reddit-cdn"
     assert body["redditPublicDiagnostics"]["lastOutcome"] in {"not-run", "page_received", "no_media"}

@@ -26,7 +26,7 @@ class GenericWebTests(unittest.TestCase):
         api.SERVICE_ROLE = self._orig_role
 
     def test_version_and_services(self):
-        self.assertEqual(api.APP_VERSION, "1.31.2")
+        self.assertEqual(api.APP_VERSION, "1.31.3")
         self.assertIn("web", api.ALL_SERVICES)
 
     def test_public_web_url_accepted_on_social_and_all(self):
@@ -85,12 +85,20 @@ class GenericWebTests(unittest.TestCase):
         try:
             api.HAS_CURL_CFFI = True
             opts = api._yt_common_options("web")
-            self.assertEqual(opts.get("extractor_args", {}).get("generic", {}).get("impersonate"), ["true"])
+            self.assertEqual(opts.get("extractor_args", {}).get("generic", {}).get("impersonate"), [""])
+            self.assertIn("impersonate", opts)
             api.HAS_CURL_CFFI = False
             opts2 = api._yt_common_options("web")
             self.assertNotIn("extractor_args", opts2)
+            self.assertNotIn("impersonate", opts2)
         finally:
             api.HAS_CURL_CFFI = orig
+
+    def test_web_cloudflare_error_message(self):
+        resp = api._extract_error(RuntimeError("ERROR: [generic] Got HTTP Error 403 caused by Cloudflare anti-bot challenge"), "web")
+        self.assertEqual(resp.status_code, 502)
+        self.assertEqual(resp.content["error"]["code"], "error.api.web.cloudflare")
+        self.assertIn("Cloudflare", resp.content["error"]["context"]["message"])
 
     def test_known_platforms_unchanged(self):
         self.assertEqual(api._normalise_and_validate("https://www.instagram.com/p/ABC/")[1], "instagram")
