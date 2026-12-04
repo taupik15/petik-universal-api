@@ -26,7 +26,7 @@ class GenericWebTests(unittest.TestCase):
         api.SERVICE_ROLE = self._orig_role
 
     def test_version_and_services(self):
-        self.assertEqual(api.APP_VERSION, "1.31.4")
+        self.assertEqual(api.APP_VERSION, "1.31.5")
         self.assertIn("web", api.ALL_SERVICES)
 
     def test_public_web_url_accepted_on_social_and_all(self):
@@ -120,6 +120,26 @@ class GenericWebTests(unittest.TestCase):
         vopts, aopts = api._available_options(info, "dailymotion")
         self.assertEqual([item["id"] for item in vopts], ["max", "720", "480"])
         self.assertTrue(len(aopts) >= 1)
+
+    def test_social_info_cache_reused_by_extract_and_download(self):
+        url = "https://www.dailymotion.com/video/xbvlvs2"
+        api.SOCIAL_INFO_CACHE.clear()
+        fake_info = {"id": "xbvlvs2", "title": "Sample DM", "formats": [{"format_id": "hls-480", "ext": "mp4", "height": 480}]}
+        with mock.patch.object(api, "_extract_info_impl", return_value=fake_info) as m_extract:
+            first = api._extract_info(url)
+            second = api._extract_info(url)
+            self.assertEqual(first["id"], "xbvlvs2")
+            self.assertEqual(second["id"], "xbvlvs2")
+            self.assertEqual(m_extract.call_count, 1)
+        captured = {}
+        def fake_impl(u, mode, quality, reuse_info=None, output_format="original", audio_quality="best"):
+            captured["reuse_info"] = reuse_info
+            return Path("/tmp/fake.mp4"), "fake.mp4", fake_info
+        with mock.patch.object(api, "_download_media_impl", side_effect=fake_impl):
+            api._download_media(url, "audio", "best")
+        self.assertIsNotNone(captured.get("reuse_info"))
+        self.assertEqual(captured["reuse_info"]["id"], "xbvlvs2")
+        api.SOCIAL_INFO_CACHE.clear()
 
     def test_known_platforms_unchanged(self):
         self.assertEqual(api._normalise_and_validate("https://www.instagram.com/p/ABC/")[1], "instagram")
