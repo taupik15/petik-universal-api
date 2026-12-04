@@ -42,7 +42,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from yt_dlp import YoutubeDL
 
-APP_VERSION = "1.31.1"
+APP_VERSION = "1.31.2"
 MAX_GALLERY_ITEMS = max(1, min(30, int(os.getenv("MAX_GALLERY_ITEMS", "20"))))
 MAX_GALLERY_SOURCE_ITEMS = MAX_GALLERY_ITEMS * 2  # Mixed carousels can contain video entries between photos.
 MAX_GALLERY_FILE_BYTES = int(os.getenv("MAX_GALLERY_FILE_MB", "20")) * 1024 * 1024
@@ -1795,6 +1795,9 @@ def _yt_common_options(platform: str | None = None, youtube_client: str | None =
     deno_path = shutil.which("deno")
     if deno_path:
         options["js_runtimes"] = {"deno": {"path": deno_path}}
+
+    if platform == "web" and HAS_CURL_CFFI:
+        options["extractor_args"] = {"generic": {"impersonate": ["true"]}}
 
     if platform == "youtube":
         options.update(YOUTUBE_RETRY_OPTIONS)
@@ -5843,12 +5846,25 @@ def preview_media(request: Request, url: str):
                 except urllib.error.HTTPError as exc:
                     upstream = exc
         status = getattr(upstream, "status", 200)
-        content_type = upstream.headers.get("Content-Type", "video/mp4")
+        raw_ct = (upstream.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        if not raw_ct or raw_ct in ("application/octet-stream", "binary/octet-stream"):
+            media_path = (urlparse(media_url).path or "").lower()
+            if media_path.endswith(".webm"):
+                content_type = "video/webm"
+            elif media_path.endswith(".mov"):
+                content_type = "video/quicktime"
+            elif media_path.endswith(".mkv"):
+                content_type = "video/x-matroska"
+            else:
+                content_type = "video/mp4"
+        else:
+            content_type = upstream.headers.get("Content-Type", "video/mp4")
         response_headers = {
             "Accept-Ranges": upstream.headers.get("Accept-Ranges", "bytes"),
             "Content-Type": content_type,
             "Cache-Control": "private, max-age=60",
             "X-Content-Type-Options": "nosniff",
+            "Cross-Origin-Resource-Policy": "cross-origin",
         }
         for key in ("Content-Length", "Content-Range"):
             value = upstream.headers.get(key)
