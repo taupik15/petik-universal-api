@@ -26,7 +26,7 @@ class GenericWebTests(unittest.TestCase):
         api.SERVICE_ROLE = self._orig_role
 
     def test_version_and_services(self):
-        self.assertEqual(api.APP_VERSION, "1.31.1")
+        self.assertEqual(api.APP_VERSION, "1.31.2")
         self.assertIn("web", api.ALL_SERVICES)
 
     def test_public_web_url_accepted_on_social_and_all(self):
@@ -79,6 +79,18 @@ class GenericWebTests(unittest.TestCase):
         fake_public = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
         with mock.patch.object(api.socket, "getaddrinfo", return_value=fake_public):
             api._assert_public_host_dns("https://example.org/video.mp4")
+
+    def test_web_enables_generic_impersonate_when_curl_cffi_available(self):
+        orig = api.HAS_CURL_CFFI
+        try:
+            api.HAS_CURL_CFFI = True
+            opts = api._yt_common_options("web")
+            self.assertEqual(opts.get("extractor_args", {}).get("generic", {}).get("impersonate"), ["true"])
+            api.HAS_CURL_CFFI = False
+            opts2 = api._yt_common_options("web")
+            self.assertNotIn("extractor_args", opts2)
+        finally:
+            api.HAS_CURL_CFFI = orig
 
     def test_known_platforms_unchanged(self):
         self.assertEqual(api._normalise_and_validate("https://www.instagram.com/p/ABC/")[1], "instagram")
