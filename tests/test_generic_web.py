@@ -26,7 +26,7 @@ class GenericWebTests(unittest.TestCase):
         api.SERVICE_ROLE = self._orig_role
 
     def test_version_and_services(self):
-        self.assertEqual(api.APP_VERSION, "1.31.3")
+        self.assertEqual(api.APP_VERSION, "1.31.4")
         self.assertIn("web", api.ALL_SERVICES)
 
     def test_public_web_url_accepted_on_social_and_all(self):
@@ -99,6 +99,27 @@ class GenericWebTests(unittest.TestCase):
         self.assertEqual(resp.status_code, 502)
         self.assertEqual(resp.content["error"]["code"], "error.api.web.cloudflare")
         self.assertIn("Cloudflare", resp.content["error"]["context"]["message"])
+
+    def test_dailymotion_impersonate_and_hls_options_without_vcodec(self):
+        orig = api.HAS_CURL_CFFI
+        try:
+            api.HAS_CURL_CFFI = True
+            opts = api._yt_common_options("dailymotion")
+            self.assertIn("impersonate", opts)
+            self.assertNotIn("extractor_args", opts)
+        finally:
+            api.HAS_CURL_CFFI = orig
+        info = {
+            "id": "xbzm3pu",
+            "title": "Dailymotion HLS sample",
+            "formats": [
+                {"format_id": "hls-480", "ext": "mp4", "protocol": "m3u8_native", "height": 480, "vcodec": None, "acodec": None},
+                {"format_id": "hls-720", "ext": "mp4", "protocol": "m3u8_native", "height": 720, "vcodec": None, "acodec": None},
+            ],
+        }
+        vopts, aopts = api._available_options(info, "dailymotion")
+        self.assertEqual([item["id"] for item in vopts], ["max", "720", "480"])
+        self.assertTrue(len(aopts) >= 1)
 
     def test_known_platforms_unchanged(self):
         self.assertEqual(api._normalise_and_validate("https://www.instagram.com/p/ABC/")[1], "instagram")
