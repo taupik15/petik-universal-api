@@ -130,12 +130,22 @@ def test_private_telegram_links_are_rejected():
 
 
 def test_untrusted_hosts_are_rejected():
-    for url in ("https://example.com/video", "https://reddit.com.example.org/video", "javascript:alert(1)"):
+    for url in (
+        "http://127.0.0.1/video",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://10.0.0.1/video.mp4",
+        "http://192.168.1.5/video.mp4",
+        "http://localhost/video",
+        "https://internal.local/video",
+        "https://example.com:8443/video",
+        "javascript:alert(1)",
+    ):
         try:
             api._normalise_and_validate(url)
         except ValueError:
             continue
         raise AssertionError(f"Unexpectedly accepted URL: {url}")
+    assert api._normalise_and_validate("https://example.com/video")[1] == "web"
 
 
 def test_inspect_returns_actual_format_choices(monkeypatch):
@@ -1143,7 +1153,7 @@ def test_instagram_public_fallback_uses_anonymous_graphql_session(monkeypatch):
 
 def test_health_reports_gallery_and_public_fallback_capabilities():
     body = client.get("/health").json()
-    assert body["version"] == "1.31.0"
+    assert body["version"] == "1.31.1"
     assert body["youtubeClientFallbacks"] in (
         ["tv_samsung", "web_safari"],
         ["mweb", "web_safari", "tv_samsung"],
@@ -3632,7 +3642,7 @@ def test_single_video_audio_download_extracts_track_when_ytdlp_returns_muxed_vid
 
 def test_health_reports_x_tiktok_reddit_and_pinterest_resolvers():
     body = client.get("/health").json()
-    assert body["version"] == "1.31.0"
+    assert body["version"] == "1.31.1"
     assert body["pinterestMediaResolver"] == "gallery-dl+yt-dlp+pin-resource+embedded-redux+pinimg-direct"
     assert body["redditPublicMediaResolver"] == "gallery-dl+anonymous-page-html+old-reddit-html-best-effort+shreddit-player+post-json-best-effort+reddit-cdn"
     assert body["redditPublicDiagnostics"]["lastOutcome"] in {"not-run", "page_received", "no_media"}
