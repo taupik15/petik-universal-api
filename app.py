@@ -13,6 +13,7 @@ import html as html_lib
 import shutil
 import secrets
 import signal
+import socket
 import calendar
 import subprocess
 import tempfile
@@ -41,7 +42,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from yt_dlp import YoutubeDL
 
-APP_VERSION = "1.31.0"
+APP_VERSION = "1.31.1"
 MAX_GALLERY_ITEMS = max(1, min(30, int(os.getenv("MAX_GALLERY_ITEMS", "20"))))
 MAX_GALLERY_SOURCE_ITEMS = MAX_GALLERY_ITEMS * 2  # Mixed carousels can contain video entries between photos.
 MAX_GALLERY_FILE_BYTES = int(os.getenv("MAX_GALLERY_FILE_MB", "20")) * 1024 * 1024
@@ -67,7 +68,7 @@ TEMP_ROOT.mkdir(parents=True, exist_ok=True)
 ALL_SERVICES = [
     "youtube", "instagram", "facebook", "tiktok", "twitter",
     "reddit", "vimeo", "pinterest", "soundcloud", "telegram", "threads", "snapchat",
-    "dailymotion", "linkedin", "spotify", "applemusic",
+    "dailymotion", "linkedin", "spotify", "applemusic", "web",
 ]
 
 
@@ -660,60 +661,137 @@ def _cleanup_expired() -> None:
             continue
 
 
+_BLOCKED_WEB_SUFFIXES = (
+    ".localhost", ".local", ".internal", ".localdomain",
+    ".home.arpa", ".arpa", ".lan", ".corp", ".intranet", ".test",
+)
+
+
+def _validate_public_web_url_static(parsed) -> None:
+    """Static SSRF guard for generic web URLs (scheme, port, hostname, literal IP)."""
+    if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username or parsed.password:
+        raise ValueError("Gunakan tautan http/https publik yang valid.")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("Port tautan tidak valid.") from exc
+    if port is not None and port not in (80, 443):
+        raise ValueError("Tautan web umum hanya mendukung port standar HTTP/HTTPS (80/443).")
+    host = parsed.hostname.lower().rstrip(".")
+    if not host or host == "localhost" or host.endswith(_BLOCKED_WEB_SUFFIXES):
+        raise ValueError("Alamat lokal/internal tidak diperbolehkan.")
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        addr = None
+    if addr is not None:
+        if not addr.is_global:
+            raise ValueError("Alamat IP privat, lokal, atau khusus tidak diperbolehkan.")
+        return
+    if "." not in host or any(not label or len(label) > 63 for label in host.split(".")):
+        raise ValueError("Nama domain tautan web tidak valid.")
+
+
+def _assert_public_host_dns(url: str) -> None:
+    """Resolve hostname and verify every returned IP is globally routable (anti-SSRF)."""
+    parsed = urlparse(url)
+    _validate_public_web_url_static(parsed)
+    host = (parsed.hostname or "").lower().rstrip(".")
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        addr = None
+    if addr is not None:
+        if not addr.is_global:
+            raise ValueError("Alamat IP privat, lokal, atau khusus tidak diperbolehkan.")
+        return
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise ValueError("Domain tautan web tidak dapat dihubungi atau gagal diresolusi DNS.") from exc
+    if not infos:
+        raise ValueError("Domain tautan web tidak memiliki alamat IP publik.")
+    for info in infos:
+        ip_text = info[4][0]
+        try:
+            ip_obj = ipaddress.ip_address(ip_text.split("%", 1)[0])
+        except ValueError as exc:
+            raise ValueError("Alamat IP hasil resolusi DNS tidak valid.") from exc
+        if not ip_obj.is_global:
+            raise ValueError("Alamat tujuan mengarah ke jaringan privat/lokal dan diblokir demi keamanan.")
+
+
+class _SafeWebRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Ensure every HTTP redirect during generic web preview stays on public hosts/ports."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        resolved = urljoin(req.full_url, newurl)
+        _assert_public_host_dns(resolved)
+        return super().redirect_request(req, fp, code, msg, headers, resolved)
+
+
 def _normalise_and_validate(raw_url: str) -> tuple[str, str]:
     value = (raw_url or "").strip().strip("\"'")
     if not value or len(value) > 2048:
         raise ValueError("Tautan kosong atau terlalu panjang.")
+    if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", value) and not re.match(r"^https?://", value, re.I):
+        raise ValueError("Gunakan tautan http/https yang valid.")
     if not re.match(r"^https?://", value, re.I):
         value = "https://" + value
     parsed = urlparse(value)
     if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username or parsed.password:
         raise ValueError("Gunakan tautan http/https yang valid.")
     host = parsed.hostname.lower().rstrip(".")
-    if not any(host == allowed or host.endswith("." + allowed) for allowed in HOSTS):
-        raise ValueError("Platform ini belum didukung oleh backend Petik.")
+    known_host = any(host == allowed or host.endswith("." + allowed) for allowed in HOSTS)
 
     path = parsed.path or "/"
-    platform = "other"
-    if host == "t.me" or host.endswith(".t.me") or host == "telegram.me":
-        platform = "telegram"
-        match = re.fullmatch(r"/(?:s/)?([A-Za-z0-9_]{3,})/(\d+)/?", path)
-        if not match or match.group(1).lower() == "c":
-            raise ValueError("Telegram hanya mendukung tautan postingan channel publik, misalnya t.me/channel/123.")
-        value = f"https://t.me/{match.group(1)}/{match.group(2)}"
-    elif host == "threads.net" or host.endswith(".threads.net") or host == "threads.com" or host.endswith(".threads.com"):
-        platform = "threads"
-        if not re.search(r"/(?:@[^/]+/post/[^/?#]+|t/[^/?#]+|share/[^/?#]+)", path):
-            raise ValueError("Tautan Threads harus mengarah ke postingan publik.")
-    elif host == "reddit.com" or host.endswith(".reddit.com") or host == "redd.it":
-        platform = "reddit"
-    elif host == "vimeo.com" or host.endswith(".vimeo.com"):
-        platform = "vimeo"
-    elif host == "pinterest.com" or host.endswith(".pinterest.com") or host == "pin.it":
-        platform = "pinterest"
-    elif host == "soundcloud.com" or host.endswith(".soundcloud.com"):
-        platform = "soundcloud"
-    elif host == "spotify.link" or host == "spotify.com" or host.endswith(".spotify.com"):
-        platform = "spotify"
-    elif host == "apple.co" or host.endswith(".apple.co") or host == "music.apple.com" or host.endswith(".music.apple.com") or host == "itunes.apple.com" or host.endswith(".itunes.apple.com"):
-        platform = "applemusic"
-    elif host == "youtube.com" or host.endswith(".youtube.com") or host in {"youtu.be", "youtube-nocookie.com"}:
-        platform = "youtube"
-    elif host == "instagram.com" or host.endswith(".instagram.com") or host == "instagr.am":
-        platform = "instagram"
-    elif host == "facebook.com" or host.endswith(".facebook.com") or host in {"fb.watch", "fb.com", "fb.me"}:
-        platform = "facebook"
-    elif host == "tiktok.com" or host.endswith(".tiktok.com"):
-        platform = "tiktok"
-    elif host in {"x.com", "twitter.com"} or host.endswith(".twitter.com"):
-        platform = "twitter"
-    elif host == "snapchat.com" or host.endswith(".snapchat.com"):
-        platform = "snapchat"
-    elif host == "dailymotion.com" or host.endswith(".dailymotion.com") or host == "dai.ly":
-        platform = "dailymotion"
-    elif host == "linkedin.com" or host.endswith(".linkedin.com"):
-        platform = "linkedin"
-    # Pemisahan server: YouTube hanya di instans YouTube, sisanya di instans sosmed.
+    platform = "web"
+    if known_host:
+        if host == "t.me" or host.endswith(".t.me") or host == "telegram.me":
+            platform = "telegram"
+            match = re.fullmatch(r"/(?:s/)?([A-Za-z0-9_]{3,})/(\d+)/?", path)
+            if not match or match.group(1).lower() == "c":
+                raise ValueError("Telegram hanya mendukung tautan postingan channel publik, misalnya t.me/channel/123.")
+            value = f"https://t.me/{match.group(1)}/{match.group(2)}"
+        elif host == "threads.net" or host.endswith(".threads.net") or host == "threads.com" or host.endswith(".threads.com"):
+            platform = "threads"
+            if not re.search(r"/(?:@[^/]+/post/[^/?#]+|t/[^/?#]+|share/[^/?#]+)", path):
+                raise ValueError("Tautan Threads harus mengarah ke postingan publik.")
+        elif host == "reddit.com" or host.endswith(".reddit.com") or host == "redd.it":
+            platform = "reddit"
+        elif host == "vimeo.com" or host.endswith(".vimeo.com"):
+            platform = "vimeo"
+        elif host == "pinterest.com" or host.endswith(".pinterest.com") or host == "pin.it":
+            platform = "pinterest"
+        elif host == "soundcloud.com" or host.endswith(".soundcloud.com"):
+            platform = "soundcloud"
+        elif host == "spotify.link" or host == "spotify.com" or host.endswith(".spotify.com"):
+            platform = "spotify"
+        elif host == "apple.co" or host.endswith(".apple.co") or host == "music.apple.com" or host.endswith(".music.apple.com") or host == "itunes.apple.com" or host.endswith(".itunes.apple.com"):
+            platform = "applemusic"
+        elif host == "youtube.com" or host.endswith(".youtube.com") or host in {"youtu.be", "youtube-nocookie.com"}:
+            platform = "youtube"
+        elif host == "instagram.com" or host.endswith(".instagram.com") or host == "instagr.am":
+            platform = "instagram"
+        elif host == "facebook.com" or host.endswith(".facebook.com") or host in {"fb.watch", "fb.com", "fb.me"}:
+            platform = "facebook"
+        elif host == "tiktok.com" or host.endswith(".tiktok.com"):
+            platform = "tiktok"
+        elif host in {"x.com", "twitter.com"} or host.endswith(".twitter.com"):
+            platform = "twitter"
+        elif host == "snapchat.com" or host.endswith(".snapchat.com"):
+            platform = "snapchat"
+        elif host == "dailymotion.com" or host.endswith(".dailymotion.com") or host == "dai.ly":
+            platform = "dailymotion"
+        elif host == "linkedin.com" or host.endswith(".linkedin.com"):
+            platform = "linkedin"
+    else:
+        if SERVICE_ROLE == "youtube":
+            raise ValueError("Server ini khusus YouTube. Platform lain ditangani server sosmed Petik.")
+        _validate_public_web_url_static(parsed)
+        platform = "web"
+
+    # Pemisahan server: YouTube hanya di instans YouTube, sisanya (termasuk web umum) di instans sosmed.
     if SERVICE_ROLE == "social" and platform == "youtube":
         raise ValueError("Tautan YouTube ditangani server khusus YouTube Petik, bukan server ini.")
     if SERVICE_ROLE == "youtube" and platform != "youtube":
@@ -1803,6 +1881,8 @@ def _extract_info(url: str) -> dict:
 def _extract_info_impl(url: str) -> dict:
     platform = _normalise_and_validate(url)[1]
     if platform != "youtube":
+        if platform == "web":
+            _assert_public_host_dns(url)
         options = _yt_common_options(platform)
         options.update({"skip_download": True, "extract_flat": False})
         with YoutubeDL(options) as ydl:
@@ -5091,7 +5171,12 @@ def _download_media_impl(url: str, mode: str, quality: str, reuse_info: dict | N
         fmt = _download_format_selector(platform, "video", quality)
         postprocessors = []
 
+    if platform == "web":
+        _assert_public_host_dns(url)
+
     def duration_filter(info: dict, *, incomplete: bool) -> str | None:
+        if platform == "web" and (info.get("is_live") or info.get("live_status") == "is_live"):
+            return "Siaran langsung (live stream) dari web umum tidak didukung untuk diunduh."
         duration = info.get("duration")
         if not incomplete and duration and duration > MAX_DURATION_SECONDS:
             return f"Durasi melebihi batas {MAX_DURATION_SECONDS // 60} menit."
@@ -5351,6 +5436,9 @@ def _extract_error(exc: Exception, platform: str):
             message = "Video YouTube ini kemungkinan privat, dibatasi usia/wilayah, khusus anggota, atau memerlukan login. Petik tidak menggunakan cookie atau login akun secara otomatis."
         else:
             message = "Client YouTube yang tersedia tidak memberikan format media yang dapat diunduh. Video mungkin dibatasi atau YouTube hanya memberikan format streaming yang tidak kompatibel."
+    elif platform == "web" and any(term in lowered for term in ("unsupported url", "not supported", "no video formats", "unable to extract", "no media", "belum didukung")):
+        code = "error.api.content.video.unavailable"
+        message = "Tidak ditemukan video publik yang dapat diambil pada halaman web ini (mungkin tidak ada video tertanam, butuh login, atau berproteksi DRM)."
     elif "unsupported url" in lowered or "not supported" in lowered or "belum didukung" in lowered:
         code = "error.api.link.unsupported"
         message = "Jenis tautan ini belum didukung oleh extractor yang tersedia."
@@ -5416,7 +5504,7 @@ def server_info(request: Request):
     if SERVICE_ROLE != "social":
         features.append("youtube-po-token-provider")
     if SERVICE_ROLE != "youtube":
-        features += ["mixed-media-gallery", "single-media-actions", "multi-media-selection", "mixed-media-zip-download", "threads-public-photo-video-gallery", "audio-video-mux-preservation", "multi-format-per-media-type", "single-video-audio-extraction", "carousel-audio-mode", "pinterest-photo-video-resolver", "reddit-public-html-fallback", "tiktok-video-only-preview", "x-single-video-audio", "spotify-oembed-metadata", "apple-music-catalog-metadata", "apple-music-official-preview"]
+        features += ["mixed-media-gallery", "single-media-actions", "multi-media-selection", "mixed-media-zip-download", "threads-public-photo-video-gallery", "audio-video-mux-preservation", "multi-format-per-media-type", "single-video-audio-extraction", "carousel-audio-mode", "pinterest-photo-video-resolver", "reddit-public-html-fallback", "tiktok-video-only-preview", "x-single-video-audio", "spotify-oembed-metadata", "apple-music-catalog-metadata", "apple-music-official-preview", "generic-web-video"]
     features.append("temporary-tunnel")
     return {
         "cobalt": {
@@ -5569,6 +5657,7 @@ def health():
         "version": APP_VERSION,
         "role": SERVICE_ROLE,
         "services": SERVICES,
+        "genericWebEnabled": SERVICE_ROLE != "youtube",
         "previewDelivery": {
             "directWhenSafe": True,
             "youtubeUsesProxy": True,
@@ -5739,11 +5828,20 @@ def preview_media(request: Request, url: str):
         if yt_proxy:
             upstream = _HttpxUpstream(media_url, headers, yt_proxy)
         else:
-            req = urllib.request.Request(media_url, headers=headers, method="GET")
-            try:
-                upstream = urllib.request.urlopen(req, timeout=30)
-            except urllib.error.HTTPError as exc:
-                upstream = exc
+            if _platform == "web":
+                _assert_public_host_dns(media_url)
+                req = urllib.request.Request(media_url, headers=headers, method="GET")
+                opener = urllib.request.build_opener(_SafeWebRedirectHandler())
+                try:
+                    upstream = opener.open(req, timeout=30)
+                except urllib.error.HTTPError as exc:
+                    upstream = exc
+            else:
+                req = urllib.request.Request(media_url, headers=headers, method="GET")
+                try:
+                    upstream = urllib.request.urlopen(req, timeout=30)
+                except urllib.error.HTTPError as exc:
+                    upstream = exc
         status = getattr(upstream, "status", 200)
         content_type = upstream.headers.get("Content-Type", "video/mp4")
         response_headers = {
