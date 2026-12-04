@@ -42,7 +42,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from yt_dlp import YoutubeDL
 
-APP_VERSION = "1.31.2"
+APP_VERSION = "1.31.3"
 MAX_GALLERY_ITEMS = max(1, min(30, int(os.getenv("MAX_GALLERY_ITEMS", "20"))))
 MAX_GALLERY_SOURCE_ITEMS = MAX_GALLERY_ITEMS * 2  # Mixed carousels can contain video entries between photos.
 MAX_GALLERY_FILE_BYTES = int(os.getenv("MAX_GALLERY_FILE_MB", "20")) * 1024 * 1024
@@ -1797,7 +1797,12 @@ def _yt_common_options(platform: str | None = None, youtube_client: str | None =
         options["js_runtimes"] = {"deno": {"path": deno_path}}
 
     if platform == "web" and HAS_CURL_CFFI:
-        options["extractor_args"] = {"generic": {"impersonate": ["true"]}}
+        options["extractor_args"] = {"generic": {"impersonate": [""]}}
+        try:
+            from yt_dlp.networking.impersonate import ImpersonateTarget
+            options["impersonate"] = ImpersonateTarget.from_str("chrome")
+        except Exception:
+            options["impersonate"] = "chrome"
 
     if platform == "youtube":
         options.update(YOUTUBE_RETRY_OPTIONS)
@@ -5439,6 +5444,9 @@ def _extract_error(exc: Exception, platform: str):
             message = "Video YouTube ini kemungkinan privat, dibatasi usia/wilayah, khusus anggota, atau memerlukan login. Petik tidak menggunakan cookie atau login akun secara otomatis."
         else:
             message = "Client YouTube yang tersedia tidak memberikan format media yang dapat diunduh. Video mungkin dibatasi atau YouTube hanya memberikan format streaming yang tidak kompatibel."
+    elif platform == "web" and any(term in lowered for term in ("cloudflare", "anti-bot challenge", "impersonate")):
+        code = "error.api.web.cloudflare"
+        message = "Halaman web ini dilindungi pemeriksaan anti-bot Cloudflare yang memblokir server (HTTP 403). Coba tempel tautan mirror/direct video-nya langsung (mis. Pixeldrain) atau unduh berkasnya ke perangkat lalu pilih lewat File Lokal."
     elif platform == "web" and any(term in lowered for term in ("unsupported url", "not supported", "no video formats", "unable to extract", "no media", "belum didukung")):
         code = "error.api.content.video.unavailable"
         message = "Tidak ditemukan video publik yang dapat diambil pada halaman web ini (mungkin tidak ada video tertanam, butuh login, atau berproteksi DRM)."
