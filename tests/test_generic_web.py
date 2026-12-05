@@ -95,10 +95,12 @@ class GenericWebTests(unittest.TestCase):
             api.HAS_CURL_CFFI = orig
 
     def test_web_cloudflare_error_message(self):
+        import json as _json
         resp = api._extract_error(RuntimeError("ERROR: [generic] Got HTTP Error 403 caused by Cloudflare anti-bot challenge"), "web")
         self.assertEqual(resp.status_code, 502)
-        self.assertEqual(resp.content["error"]["code"], "error.api.web.cloudflare")
-        self.assertIn("Cloudflare", resp.content["error"]["context"]["message"])
+        payload = resp.content if hasattr(resp, "content") else _json.loads(resp.body.decode("utf-8"))
+        self.assertEqual(payload["error"]["code"], "error.api.web.cloudflare")
+        self.assertIn("Cloudflare", payload["error"]["context"]["message"])
 
     def test_dailymotion_impersonate_and_hls_options_without_vcodec(self):
         orig = api.HAS_CURL_CFFI

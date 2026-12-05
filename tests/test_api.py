@@ -63,7 +63,7 @@ def test_health_endpoint_and_version():
     response = client.get("/health")
     assert response.status_code == 200
     assert response.json()["status"] == "healthy"
-    assert response.json()["version"] == "1.30.0"
+    assert response.json()["version"] == api.APP_VERSION
     limits = response.json()["downloadLimits"]
     assert limits["maxFileMB"] == api.MAX_FILE_MB
     assert limits["maxDurationSeconds"] == api.MAX_DURATION_SECONDS
@@ -1875,7 +1875,7 @@ def test_bgutil_provider_status_rejects_version_mismatch(monkeypatch):
 
 def test_health_exposes_v111_youtube_diagnostics_without_sensitive_fields():
     payload = client.get("/health").json()
-    assert payload["version"] == "1.30.0"
+    assert payload["version"] == api.APP_VERSION
     assert "youtubePoTokenTelemetryAvailable" in payload
     assert payload["youtubeForceIPv4"] is True
     assert payload["youtubeWpc"]["runtimeEnabled"] is False

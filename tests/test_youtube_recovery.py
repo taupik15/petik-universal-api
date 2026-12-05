@@ -152,7 +152,7 @@ class Concurrency(unittest.TestCase):
 
     def test_third_slot_gets_busy_response_and_capacity_returns(self):
         sem = threading.BoundedSemaphore(2)
-        orig_slots, orig_rl = api.download_slots, api._rate_limited
+        orig_slots, orig_rl, orig_ck = api.download_slots, api._rate_limited, api._client_key
         api.download_slots = sem
         api._rate_limited = lambda key: False
         api._client_key = lambda request: "t"
@@ -164,7 +164,7 @@ class Concurrency(unittest.TestCase):
             sem.release()
             self.assertIsNone(api._acquire(None))
         finally:
-            api.download_slots, api._rate_limited = orig_slots, orig_rl
+            api.download_slots, api._rate_limited, api._client_key = orig_slots, orig_rl, orig_ck
 
     def test_stale_job_is_flagged_not_removed(self):
         with api.YOUTUBE_JOBS_LOCK:
