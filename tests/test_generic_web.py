@@ -26,7 +26,7 @@ class GenericWebTests(unittest.TestCase):
         api.SERVICE_ROLE = self._orig_role
 
     def test_version_and_services(self):
-        self.assertEqual(api.APP_VERSION, "1.31.5")
+        self.assertEqual(api.APP_VERSION, "1.31.6")
         self.assertIn("web", api.ALL_SERVICES)
 
     def test_public_web_url_accepted_on_social_and_all(self):
@@ -140,6 +140,25 @@ class GenericWebTests(unittest.TestCase):
         self.assertIsNotNone(captured.get("reuse_info"))
         self.assertEqual(captured["reuse_info"]["id"], "xbvlvs2")
         api.SOCIAL_INFO_CACHE.clear()
+
+    def test_prepare_reuse_info_strips_inspect_selected_keys(self):
+        raw = {
+            "id": "xbvlvs2",
+            "title": "Sample DM",
+            "format_id": "hls-720",
+            "requested_formats": [{"format_id": "hls-720"}],
+            "requested_downloads": [{"filepath": "/tmp/a.mp4"}],
+            "url": "https://cdn.example/video.m3u8",
+            "formats": [{"format_id": "hls-480", "ext": "mp4", "height": 480}],
+        }
+        cleaned = api._prepare_reuse_info(raw)
+        self.assertIn("formats", cleaned)
+        self.assertNotIn("requested_formats", cleaned)
+        self.assertNotIn("requested_downloads", cleaned)
+        self.assertNotIn("format_id", cleaned)
+        self.assertNotIn("url", cleaned)
+        # Original dict must remain untouched
+        self.assertIn("requested_formats", raw)
 
     def test_known_platforms_unchanged(self):
         self.assertEqual(api._normalise_and_validate("https://www.instagram.com/p/ABC/")[1], "instagram")
