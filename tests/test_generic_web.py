@@ -26,7 +26,7 @@ class GenericWebTests(unittest.TestCase):
         api.SERVICE_ROLE = self._orig_role
 
     def test_version_and_services(self):
-        self.assertEqual(api.APP_VERSION, "1.31.6")
+        self.assertEqual(api.APP_VERSION, "1.31.7")
         self.assertIn("web", api.ALL_SERVICES)
 
     def test_public_web_url_accepted_on_social_and_all(self):
@@ -159,6 +159,22 @@ class GenericWebTests(unittest.TestCase):
         self.assertNotIn("url", cleaned)
         # Original dict must remain untouched
         self.assertIn("requested_formats", raw)
+
+    def test_preview_hls_url_and_direct_tunnel_passthrough(self):
+        info = {
+            "id": "xbvlvs2",
+            "formats": [
+                {"format_id": "hls-1080", "ext": "mp4", "protocol": "m3u8_native", "height": 1080, "url": "https://cdn.dmcdn.net/1080.m3u8"},
+                {"format_id": "hls-720", "ext": "mp4", "protocol": "m3u8_native", "height": 720, "url": "https://cdn.dmcdn.net/720.m3u8"},
+                {"format_id": "hls-480", "ext": "mp4", "protocol": "m3u8_native", "height": 480, "url": "https://cdn.dmcdn.net/480.m3u8"},
+            ],
+        }
+        self.assertIsNone(api._preview_url(info, "dailymotion"))
+        self.assertEqual(api._preview_hls_url(info, "dailymotion"), "https://cdn.dmcdn.net/720.m3u8")
+        self.assertTrue(api._is_direct_preview_stream_url("https://rue-cobalt.xenon.zone/tunnel?id=abc123", "web"))
+        self.assertTrue(api._is_direct_preview_stream_url("https://cdn.example.com/video/clip.mp4", "web"))
+        self.assertFalse(api._is_direct_preview_stream_url("https://example.com/watch?v=1", "web"))
+        self.assertFalse(api._is_direct_preview_stream_url("https://www.dailymotion.com/video/xbvlvs2", "dailymotion"))
 
     def test_known_platforms_unchanged(self):
         self.assertEqual(api._normalise_and_validate("https://www.instagram.com/p/ABC/")[1], "instagram")
