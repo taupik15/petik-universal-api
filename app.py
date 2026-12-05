@@ -42,7 +42,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from yt_dlp import YoutubeDL
 
-APP_VERSION = "1.31.5"
+APP_VERSION = "1.31.6"
 MAX_GALLERY_ITEMS = max(1, min(30, int(os.getenv("MAX_GALLERY_ITEMS", "20"))))
 MAX_GALLERY_SOURCE_ITEMS = MAX_GALLERY_ITEMS * 2  # Mixed carousels can contain video entries between photos.
 MAX_GALLERY_FILE_BYTES = int(os.getenv("MAX_GALLERY_FILE_MB", "20")) * 1024 * 1024
@@ -352,6 +352,23 @@ def _get_social_info(url: str) -> dict | None:
     if not cached or cached[1] <= now:
         return None
     return copy.deepcopy(cached[0])
+
+
+_REUSE_TRANSIENT_KEYS = (
+    "requested_formats", "requested_downloads", "format", "format_id",
+    "format_note", "ext", "url", "manifest_url", "protocol",
+    "__files_to_merge", "__files_to_move", "_filename", "filename",
+)
+
+
+def _prepare_reuse_info(reuse_info: dict) -> dict:
+    """Strip inspect-time selected-format fields when a full formats list is cached,
+    so ydl.process_ie_result() cleanly applies the new mode/quality selector (e.g. audio)."""
+    prepared = copy.deepcopy(reuse_info)
+    if isinstance(prepared.get("formats"), list) and prepared["formats"]:
+        for key in _REUSE_TRANSIENT_KEYS:
+            prepared.pop(key, None)
+    return prepared
 
 
 
@@ -5312,7 +5329,7 @@ def _download_media_impl(url: str, mode: str, quality: str, reuse_info: dict | N
                 _update_youtube_diagnostics(lastStrategy=str(client))
             with YoutubeDL(options) as ydl:
                 if reuse_attempt:
-                    info = ydl.process_ie_result(copy.deepcopy(reuse_info), download=True)
+                    info = ydl.process_ie_result(_prepare_reuse_info(reuse_info), download=True)
                 else:
                     info = ydl.extract_info(url, download=True)
                 if not info:
@@ -5365,6 +5382,7 @@ def _download_media_impl(url: str, mode: str, quality: str, reuse_info: dict | N
             shutil.rmtree(job_dir, ignore_errors=True)
             if platform != "youtube":
                 if reuse_attempt:
+                    time.sleep(1.0)
                     continue  # cached inspect info failed (e.g. expired URL); fall back to fresh extract_info
                 raise
             observed_429 = bool(getattr(diagnostic_logger, "http_429_seen", False))
