@@ -42,7 +42,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from yt_dlp import YoutubeDL
 
-APP_VERSION = "1.31.6"
+APP_VERSION = "1.31.7"
 MAX_GALLERY_ITEMS = max(1, min(30, int(os.getenv("MAX_GALLERY_ITEMS", "20"))))
 MAX_GALLERY_SOURCE_ITEMS = MAX_GALLERY_ITEMS * 2  # Mixed carousels can contain video entries between photos.
 MAX_GALLERY_FILE_BYTES = int(os.getenv("MAX_GALLERY_FILE_MB", "20")) * 1024 * 1024
@@ -2173,6 +2173,37 @@ def _preview_url(info: dict, platform: str) -> str | None:
     if root_url and not _is_none_codec(info.get("vcodec")) and not _is_none_codec(info.get("acodec")) \
             and ext not in ({item.lstrip(".") for item in IMAGE_EXTENSIONS} | {"mp3", "m4a", "aac", "wav", "flac", "ogg", "opus", "m3u8", "mpd"}):
         return root_url
+    return None
+
+
+def _preview_hls_url(info: dict, platform: str) -> str | None:
+    """Choose a browser-playable HLS (.m3u8) stream (for Safari native HLS preview)
+    when progressive MP4 preview is unavailable (e.g. Dailymotion)."""
+    if platform in {"soundcloud", "spotify", "applemusic"}:
+        return None
+    candidates = []
+    for fmt in _media_formats(info):
+        url = _safe_preview_url(fmt.get("url"))
+        if not url:
+            continue
+        ext = str(fmt.get("ext") or "").lower()
+        protocol = str(fmt.get("protocol") or "").lower()
+        path = (urlparse(url).path or "").lower()
+        if not (ext == "m3u8" or "m3u8" in protocol or path.endswith(".m3u8")):
+            continue
+        vcodec, acodec = fmt.get("vcodec"), fmt.get("acodec")
+        if _is_none_codec(vcodec) or (_is_none_codec(acodec) and platform != "tiktok"):
+            continue
+        height = fmt.get("height")
+        height = int(height) if isinstance(height, (int, float)) and height > 0 else 0
+        candidates.append((0 if 0 < height <= 720 else 1, -min(height or 720, 720), url))
+    if candidates:
+        candidates.sort()
+        return candidates[0][-1]
+    for key in ("manifest_url", "url"):
+        cand = _safe_preview_url(info.get(key))
+        if cand and (urlparse(cand).path or "").lower().endswith(".m3u8"):
+            return cand
     return None
 
 
@@ -5085,6 +5116,7 @@ def _inspect_payload(url: str, platform: str) -> dict:
         "thumbnail": _safe_thumbnail(info or {}) or next((item.get("thumbnail") for item in media_items if item.get("thumbnail")), None),
         "previewUrl": _preview_url(info, platform) if info else None,
         "previewDirectUrl": _preview_direct_url(info, platform) if info else None,
+        "previewHlsUrl": _preview_hls_url(info, platform) if info else None,
         "directUrls": _direct_media_urls(info, platform),
         "videoOptions": videos,
         "audioOptions": audios,
@@ -5868,6 +5900,23 @@ def health():
 
 
 
+def _is_direct_preview_stream_url(url: str, platform: str) -> bool:
+    """True for direct media files or Cobalt /tunnel URLs passed to /api/preview
+    so Safari under COEP: require-corp receives Cross-Origin-Resource-Policy: cross-origin."""
+    if platform != "web":
+        return False
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return False
+    path = (parsed.path or "").lower()
+    if path.endswith((".mp4", ".m4v", ".mov", ".webm")):
+        return True
+    if path.rstrip("/").endswith("/tunnel") and bool(parsed.query):
+        return True
+    return False
+
+
 def _preview_source(url: str) -> tuple[str, dict]:
     """Resolve and briefly cache a browser-playable progressive media URL."""
     now = time.time()
@@ -5875,8 +5924,13 @@ def _preview_source(url: str) -> tuple[str, dict]:
         cached = preview_cache.get(url)
         if cached and cached[2] > now:
             return cached[0], cached[1]
+    platform = _normalise_and_validate(url)[1]
+    if _is_direct_preview_stream_url(url, platform):
+        _assert_public_host_dns(url)
+        headers = {"User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Version/17.0 Mobile/15E148 Safari/604.1"}
+        return url, headers
     info = _extract_info(url)
-    media_url = _preview_url(info, _normalise_and_validate(url)[1])
+    media_url = _preview_url(info, platform)
     if info.get("_petik_proxy"):
         with state_lock:
             youtube_preview_proxy[url] = info["_petik_proxy"]
@@ -5933,6 +5987,10 @@ def preview_media(request: Request, url: str):
                     upstream = exc
         status = getattr(upstream, "status", 200)
         raw_ct = (upstream.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        if _is_direct_preview_stream_url(source_url, _platform) and (
+            raw_ct.startswith("text/") or raw_ct in ("application/json", "application/javascript", "application/xhtml+xml")
+        ):
+            raise RuntimeError("URL pratinjau langsung tidak mengembalikan stream media.")
         if not raw_ct or raw_ct in ("application/octet-stream", "binary/octet-stream"):
             media_path = (urlparse(media_url).path or "").lower()
             if media_path.endswith(".webm"):
