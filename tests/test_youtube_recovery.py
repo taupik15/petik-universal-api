@@ -32,13 +32,14 @@ def _install_stubs() -> None:
         def add_middleware(self, *a, **k): pass
         def _deco(self, *a, **k):
             return lambda fn: fn
-        get = post = _deco
+        get = post = exception_handler = _deco
 
     class _Resp:
         def __init__(self, content=None, status_code=200, headers=None, **k):
             self.content, self.status_code, self.headers = content, status_code, headers or {}
 
     fastapi = types.ModuleType("fastapi"); fastapi.FastAPI = _App; fastapi.Request = object
+    fexc = types.ModuleType("fastapi.exceptions"); fexc.RequestValidationError = type("RequestValidationError", (Exception,), {})
     mw = types.ModuleType("fastapi.middleware"); cors = types.ModuleType("fastapi.middleware.cors")
     cors.CORSMiddleware = object
     resp = types.ModuleType("fastapi.responses")
@@ -49,7 +50,7 @@ def _install_stubs() -> None:
         setattr(httpx, name, type(name, (), {}))
     ydl = types.ModuleType("yt_dlp"); ydl.YoutubeDL = object
     sys.modules.update({
-        "fastapi": fastapi, "fastapi.middleware": mw, "fastapi.middleware.cors": cors,
+        "fastapi": fastapi, "fastapi.exceptions": fexc, "fastapi.middleware": mw, "fastapi.middleware.cors": cors,
         "fastapi.responses": resp, "httpx": httpx, "yt_dlp": ydl,
     })
 
@@ -250,7 +251,7 @@ class TokenRecovery(unittest.TestCase):
 class Limits(unittest.TestCase):
     def test_youtube_role_limits(self):
         limits = api._role_limits("youtube", {})
-        self.assertEqual((limits["max_file_mb"], limits["max_duration_seconds"], limits["max_concurrent_downloads"]), (512, 7200, 2))
+        self.assertEqual((limits["max_file_mb"], limits["max_duration_seconds"], limits["max_concurrent_downloads"]), (200, 7200, 1))
 
     def test_runtime_status_has_no_secret_fields(self):
         text = str(api._runtime_dependency_status(force=True)).lower()

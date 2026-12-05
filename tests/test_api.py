@@ -59,24 +59,31 @@ def test_render_file_urls_use_the_current_service_host(monkeypatch):
     assert api._base_url(request) == "https://petik-yt-api.onrender.com"
 
 
-def test_health_endpoint_and_version():
+def test_health_endpoint_and_version(monkeypatch):
     response = client.get("/health")
     assert response.status_code == 200
-    assert response.json()["status"] == "healthy"
-    assert response.json()["version"] == api.APP_VERSION
-    limits = response.json()["downloadLimits"]
+    pub = response.json()
+    assert pub["status"] == "healthy"
+    assert pub["version"] == api.APP_VERSION
+    limits = pub["downloadLimits"]
     assert limits["maxFileMB"] == api.MAX_FILE_MB
     assert limits["maxDurationSeconds"] == api.MAX_DURATION_SECONDS
     assert limits["maxConcurrentDownloads"] == api.MAX_CONCURRENT
-    assert "javascriptRuntime" in response.json()
-    assert response.json()["youtubePoTokenProvider"] == "bgutil-http"
-    assert isinstance(response.json()["youtubePoTokenProviderReady"], bool)
-    assert response.json()["mixedMediaAvailable"] is True
-    assert isinstance(response.json()["ffmpegAvailable"], bool)
-    assert response.json()["mediaOutputOptions"]["default"]["photoResolution"] == "max"
-    assert "flac" in response.json()["mediaOutputOptions"]["audioFormats"]
-    assert response.json()["maxGalleryVideoMB"] >= 1
-    policy = response.json()["youtubeRequestPolicy"]
+    assert pub["mixedMediaAvailable"] is True
+    assert isinstance(pub["ffmpegAvailable"], bool)
+    assert pub["mediaOutputOptions"]["default"]["photoResolution"] == "max"
+    assert "flac" in pub["mediaOutputOptions"]["audioFormats"]
+    assert pub["maxGalleryVideoMB"] >= 1
+    assert "youtubeWarpPool" not in pub and "runtime" not in pub and "memory" not in pub
+
+    monkeypatch.setenv("YOUTUBE_RESTART_TOKEN", "test-admin-token")
+    detail = client.get("/api/diagnostics/health", headers={"X-Petik-Admin-Token": "test-admin-token"})
+    assert detail.status_code == 200
+    full = detail.json()
+    assert "javascriptRuntime" in full
+    assert full["youtubePoTokenProvider"] == "bgutil-http"
+    assert isinstance(full["youtubePoTokenProviderReady"], bool)
+    policy = full["youtubeRequestPolicy"]
     assert policy["retries"] == 0
     assert policy["extractorRetries"] == 0
     assert policy["fragmentRetries"] == 0
@@ -253,7 +260,7 @@ def test_soundcloud_inspect_is_audio_only(monkeypatch):
 
 def test_inspect_rejects_bad_url(monkeypatch):
     no_rate_limit(monkeypatch)
-    response = client.post("/api/inspect", json={"url": "https://example.org/private"})
+    response = client.post("/api/inspect", json={"url": "http://127.0.0.1/private"})
     assert response.status_code == 400
     assert response.json()["error"]["code"] == "error.api.link.unsupported"
 
@@ -401,10 +408,12 @@ def test_preview_endpoint_forwards_range_and_streams_bytes(monkeypatch):
     captured = {}
     no_rate_limit(monkeypatch)
     monkeypatch.setattr(api, "_preview_source", lambda _url: ("https://cdn.example/video.mp4", {}))
-    def fake_urlopen(request, timeout=30):
-        captured["range"] = request.headers.get("Range")
-        return FakeUpstream(b"test")
-    monkeypatch.setattr(api.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(api, "_assert_public_host_dns", lambda _url: None)
+    class FakeOpener:
+        def open(self, request, timeout=30):
+            captured["range"] = request.headers.get("Range")
+            return FakeUpstream(b"test")
+    monkeypatch.setattr(api.urllib.request, "build_opener", lambda *a, **k: FakeOpener())
 
     response = client.get(
         "/api/preview",
@@ -432,8 +441,13 @@ def test_preview_not_blocked_by_busy_download_slot_or_download_rate_limit(monkey
         status = 200
         headers = {"Content-Type": "video/mp4"}
 
+    class FakeOpener:
+        def open(self, *a, **k):
+            return FakeUpstream(b"ok")
+
     monkeypatch.setattr(api, "_preview_source", lambda _url: ("https://cdn.example/v.mp4", {}))
-    monkeypatch.setattr(api.urllib.request, "urlopen", lambda *a, **k: FakeUpstream(b"ok"))
+    monkeypatch.setattr(api, "_assert_public_host_dns", lambda _url: None)
+    monkeypatch.setattr(api.urllib.request, "build_opener", lambda *a, **k: FakeOpener())
     assert api.download_slots.acquire(blocking=False)  # unduhan sedang jalan
     try:
         for _ in range(25):  # lebih banyak dari RATE_LIMIT_COUNT unduhan
@@ -443,8 +457,9 @@ def test_preview_not_blocked_by_busy_download_slot_or_download_rate_limit(monkey
         api.download_slots.release()
 
 
-def test_health_reports_ytdlp_version():
-    body = client.get("/health").json()
+def test_health_reports_ytdlp_version(monkeypatch):
+    monkeypatch.setenv("YOUTUBE_RESTART_TOKEN", "test-admin-token")
+    body = client.get("/api/diagnostics/health", headers={"X-Petik-Admin-Token": "test-admin-token"}).json()
     assert body["ytdlpVersion"] and body["ytdlpVersion"] != ""
 
 
@@ -1151,9 +1166,10 @@ def test_instagram_public_fallback_uses_anonymous_graphql_session(monkeypatch):
     assert "cookies.txt" not in str(FakeCurl.last_session.calls)
 
 
-def test_health_reports_gallery_and_public_fallback_capabilities():
-    body = client.get("/health").json()
-    assert body["version"] == "1.31.7"
+def test_health_reports_gallery_and_public_fallback_capabilities(monkeypatch):
+    monkeypatch.setenv("YOUTUBE_RESTART_TOKEN", "test-admin-token")
+    body = client.get("/api/diagnostics/health", headers={"X-Petik-Admin-Token": "test-admin-token"}).json()
+    assert body["version"] == "1.32.0"
     assert body["youtubeClientFallbacks"] in (
         ["tv_samsung", "web_safari"],
         ["mweb", "web_safari", "tv_samsung"],
@@ -1671,10 +1687,11 @@ def test_youtube_embedded_fallback_does_not_request_bgutil_token(monkeypatch):
     monkeypatch.setattr(api, "_bgutil_provider_status", lambda: {
         "ready": True,
         "baseUrl": "http://127.0.0.1:4416",
+        "clientBaseUrl": "http://127.0.0.1:4417",
     })
     options = api._yt_common_options("youtube", "web_embedded")
     assert options["extractor_args"]["youtube"]["player_client"] == ["web_embedded"]
-    assert "youtubepot-bgutilhttp" not in options["extractor_args"]
+    assert options["extractor_args"]["youtubepot-bgutilhttp"] == {"base_url": ["http://127.0.0.1:4417"]}
 
 
 def test_youtube_does_not_force_a_specific_client_without_provider(monkeypatch):
@@ -1825,7 +1842,7 @@ def test_youtube_error_explains_po_token_and_ip_restrictions():
     response = api._extract_error(RuntimeError("Sign in to confirm you're not a bot"), "youtube")
     payload = json.loads(response.body.decode("utf-8"))
     assert payload["error"]["code"] == "error.api.youtube.restricted"
-    assert "penyebab pastinya belum dapat dipastikan" in payload["error"]["context"]["message"]
+    assert "anti-bot" in payload["error"]["context"]["message"].lower()
 
 
 
@@ -1873,8 +1890,9 @@ def test_bgutil_provider_status_rejects_version_mismatch(monkeypatch):
 
 # v1.11 compatibility tests plus v1.12 diagnostics, optional cookies, and telemetry event tests.
 
-def test_health_exposes_v111_youtube_diagnostics_without_sensitive_fields():
-    payload = client.get("/health").json()
+def test_health_exposes_v111_youtube_diagnostics_without_sensitive_fields(monkeypatch):
+    monkeypatch.setenv("YOUTUBE_RESTART_TOKEN", "test-admin-token")
+    payload = client.get("/api/diagnostics/health", headers={"X-Petik-Admin-Token": "test-admin-token"}).json()
     assert payload["version"] == api.APP_VERSION
     assert "youtubePoTokenTelemetryAvailable" in payload
     assert payload["youtubeForceIPv4"] is True
@@ -1900,7 +1918,7 @@ def test_youtube_hls_strategy_maps_to_web_safari_and_forces_ipv4(monkeypatch):
     monkeypatch.setenv("YOUTUBE_FORCE_IPV4", "1")
     options = api._yt_common_options("youtube", "web_safari_hls")
     assert options["extractor_args"]["youtube"]["player_client"] == ["web_safari"]
-    assert "youtubepot-bgutilhttp" not in options["extractor_args"]
+    assert options["extractor_args"]["youtubepot-bgutilhttp"] == {"base_url": ["http://127.0.0.1:4417"]}
     assert options["source_address"] == "0.0.0.0"
 
 
@@ -1982,7 +2000,8 @@ def test_pot_telemetry_metrics_only_keep_aggregate_counts():
 
 def test_wpc_is_not_enabled_by_default_even_if_health_is_requested(monkeypatch):
     monkeypatch.delenv("YOUTUBE_WPC_ENABLED", raising=False)
-    payload = client.get("/health").json()["youtubeWpc"]
+    monkeypatch.setenv("YOUTUBE_RESTART_TOKEN", "test-admin-token")
+    payload = client.get("/api/diagnostics/health", headers={"X-Petik-Admin-Token": "test-admin-token"}).json()["youtubeWpc"]
     assert payload["requested"] is False
     assert payload["runtimeEnabled"] is False
 
@@ -2369,7 +2388,8 @@ def test_health_reports_effective_provider_and_bgutil_separately(monkeypatch):
         "baseUrl": "http://127.0.0.1:4416", "clientBaseUrl": "http://127.0.0.1:4417",
         "telemetryAvailable": True, "telemetry": {},
     })
-    payload = client.get("/health").json()
+    monkeypatch.setenv("YOUTUBE_RESTART_TOKEN", "test-admin-token")
+    payload = client.get("/api/diagnostics/health", headers={"X-Petik-Admin-Token": "test-admin-token"}).json()
     assert payload["youtubePoTokenProvider"] == "bgutil-http"
     assert payload["youtubePoTokenProviderReady"] is True
     assert payload["youtubeBgutilProviderReady"] is True
@@ -2377,6 +2397,7 @@ def test_health_reports_effective_provider_and_bgutil_separately(monkeypatch):
 
 def test_health_reports_unavailable_when_no_provider_is_ready(monkeypatch):
     monkeypatch.setenv("YOUTUBE_POT_PROVIDER_MODE", "wpc")
+    monkeypatch.setenv("YOUTUBE_RESTART_TOKEN", "test-admin-token")
     monkeypatch.setattr(api, "_bgutil_provider_status", lambda: {
         "enabled": False, "ready": False, "serverAvailable": False,
         "pluginVersion": None, "serverVersion": None, "serverUptimeSeconds": None,
@@ -2387,7 +2408,7 @@ def test_health_reports_unavailable_when_no_provider_is_ready(monkeypatch):
         "requested": True, "pluginInstalled": False, "runtimeAvailable": False,
         "runtimeEnabled": False, "browserAvailable": False,
     })
-    payload = client.get("/health").json()
+    payload = client.get("/api/diagnostics/health", headers={"X-Petik-Admin-Token": "test-admin-token"}).json()
     assert payload["youtubePoTokenProvider"] == "unavailable"
     assert payload["youtubePoTokenProviderEnabled"] is False
     assert payload["youtubePoTokenProviderReady"] is False
@@ -2429,7 +2450,7 @@ def test_youtube_http_429_stops_fallback_and_activates_cooldown(monkeypatch):
     monkeypatch.setattr(api, "YoutubeDL", FakeYDL)
     with pytest.raises(RuntimeError, match="HTTP Error 429"):
         api._extract_info("https://youtu.be/429stoptest1")
-    assert calls == ["tv_samsung"]
+    assert calls == ["mweb"]
     snap = api._youtube_diagnostics_snapshot()
     assert snap["lastErrorCode"] == "http_429"
     assert snap["http429Observed"] is True
@@ -2573,7 +2594,11 @@ def test_youtube_network_probe_429_is_classified_and_cooldown_applies(monkeypatc
     assert response.status_code == 503
     assert response.json()["status"] == "rate_limited"
     assert len(calls) == 1, "stop the probe after the first upstream HTTP 429"
-    assert api._youtube_rate_control_snapshot()["cooldownRemainingSeconds"] > 0
+    # Diagnostic probe is read-only and must never lock out YouTube users via global cooldown.
+    assert api._youtube_rate_control_snapshot()["cooldownRemainingSeconds"] == 0
+    # When admin token is configured, unauthenticated calls are rejected.
+    monkeypatch.setenv("YOUTUBE_RESTART_TOKEN", "net-admin-secret")
+    assert client.get("/api/diagnostics/youtube-network").status_code == 403
 
 
 def test_recent_inspect_allows_one_immediate_save_without_extra_wait(monkeypatch):
@@ -2789,13 +2814,13 @@ def test_inspect_returns_400_on_wrong_server_role(monkeypatch):
 def test_role_limits_keep_youtube_and_social_separate():
     youtube = api._role_limits("youtube", {})
     social = api._role_limits("social", {})
-    assert youtube["max_file_mb"] == 512
+    assert youtube["max_file_mb"] == 200
     assert youtube["max_duration_seconds"] == 7200
-    assert youtube["max_concurrent_downloads"] == 2
+    assert youtube["max_concurrent_downloads"] == 1
     assert youtube["transcode_timeout_seconds"] == 900
     assert social["max_file_mb"] == 140
     assert social["max_duration_seconds"] == 3600
-    assert social["max_concurrent_downloads"] == 2
+    assert social["max_concurrent_downloads"] == 1
     assert social["transcode_timeout_seconds"] == 240
 
 
@@ -2886,12 +2911,13 @@ def test_warp_rotation_status_reads_rotator_file(tmp_path, monkeypatch):
     assert api._warp_rotation_status() == {"enabled": False}
 
 
-def test_health_exposes_warp_rotation_block():
-    body = client.get("/health").json()
+def test_health_exposes_warp_rotation_block(monkeypatch):
+    monkeypatch.setenv("YOUTUBE_RESTART_TOKEN", "test-admin-token")
+    body = client.get("/api/diagnostics/health", headers={"X-Petik-Admin-Token": "test-admin-token"}).json()
     assert "youtubeWarpRotation" in body and "enabled" in body["youtubeWarpRotation"]
 
 
-# --- v1.21: restart server YouTube dari web ---
+# --- v1.21 / v1.32: restart server YouTube (fail-closed) ---
 
 @pytest.fixture
 def restart_env(monkeypatch):
@@ -2911,17 +2937,19 @@ def _mark_youtube_block(code="bot_check"):
 
 
 def test_restart_refused_without_recent_youtube_block(restart_env):
+    # v1.32 fail-closed: without YOUTUBE_RESTART_TOKEN configured, restart returns 503.
     api._update_youtube_diagnostics(lastOutcome="success", lastErrorCode=None)
     response = client.post("/api/youtube/restart")
-    assert response.status_code == 409
-    assert response.json()["error"]["code"] == "restart.not_needed"
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "restart.disabled"
     assert restart_env == []
 
 
-def test_restart_accepted_after_bot_check_and_returns_boot_id(restart_env):
+def test_restart_accepted_after_bot_check_and_returns_boot_id(restart_env, monkeypatch):
     import time as _time
+    monkeypatch.setenv("YOUTUBE_RESTART_TOKEN", "rahasia")
     _mark_youtube_block("bot_check")
-    response = client.post("/api/youtube/restart")
+    response = client.post("/api/youtube/restart", headers={"X-Petik-Restart-Token": "rahasia"})
     assert response.status_code == 200
     body = response.json()
     assert body["status"] == "restarting" and body["bootId"] == api.BOOT_ID
@@ -2931,9 +2959,10 @@ def test_restart_accepted_after_bot_check_and_returns_boot_id(restart_env):
 
 def test_restart_refused_when_process_just_started(restart_env, monkeypatch):
     import time as _time
+    monkeypatch.setenv("YOUTUBE_RESTART_TOKEN", "rahasia")
     monkeypatch.setattr(api, "APP_STARTED_MONOTONIC", _time.monotonic() - 5)
     _mark_youtube_block("http_429")
-    response = client.post("/api/youtube/restart")
+    response = client.post("/api/youtube/restart", headers={"X-Petik-Restart-Token": "rahasia"})
     assert response.status_code == 409 and response.json()["error"]["code"] == "restart.too_soon"
 
 
@@ -3640,9 +3669,10 @@ def test_single_video_audio_download_extracts_track_when_ytdlp_returns_muxed_vid
     assert filename.endswith(".m4a")
 
 
-def test_health_reports_x_tiktok_reddit_and_pinterest_resolvers():
-    body = client.get("/health").json()
-    assert body["version"] == "1.31.7"
+def test_health_reports_x_tiktok_reddit_and_pinterest_resolvers(monkeypatch):
+    monkeypatch.setenv("YOUTUBE_RESTART_TOKEN", "test-admin-token")
+    body = client.get("/api/diagnostics/health", headers={"X-Petik-Admin-Token": "test-admin-token"}).json()
+    assert body["version"] == "1.32.0"
     assert body["pinterestMediaResolver"] == "gallery-dl+yt-dlp+pin-resource+embedded-redux+pinimg-direct"
     assert body["redditPublicMediaResolver"] == "gallery-dl+anonymous-page-html+old-reddit-html-best-effort+shreddit-player+post-json-best-effort+reddit-cdn"
     assert body["redditPublicDiagnostics"]["lastOutcome"] in {"not-run", "page_received", "no_media"}
@@ -3867,3 +3897,44 @@ def test_reddit_public_page_tries_old_reddit_html_after_main_host_block(monkeypa
 def test_health_describes_reddit_anonymous_limits_without_auth_bypass():
     body = client.get("/health").json()
     assert "no login/cookie bypass" in body["redditAnonymousAccessPolicy"]
+
+
+def test_v132_body_limit_413_and_post_root_music_guard_and_progress_ratelimit(monkeypatch):
+    no_rate_limit(monkeypatch)
+    # 1. POST body > 64 KB rejected with HTTP 413 clean Indonesian JSON
+    oversized = '{"url":"https://youtu.be/abcdefghijk","pad":"' + ("x" * (66 * 1024)) + '"}'
+    r413 = client.post("/api/inspect", content=oversized.encode("utf-8"), headers={"Content-Type": "application/json"})
+    assert r413.status_code == 413
+    assert r413.json()["error"]["code"] == "error.api.request.too_large"
+    assert r413.headers.get("cross-origin-resource-policy") == "cross-origin"
+
+    # 2. Invalid JSON triggers clean Indonesian RequestValidationError handler (422)
+    r422 = client.post("/api/inspect", content=b"{bad json", headers={"Content-Type": "application/json"})
+    assert r422.status_code == 422
+    assert r422.json()["error"]["code"] == "error.api.request.invalid"
+
+    # 3. Cobalt-compatible POST / rejects Spotify & Apple Music catalog URLs with 400
+    for url in (
+        "https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT",
+        "https://music.apple.com/us/album/demo/123456?i=7890",
+    ):
+        rm = client.post("/", json={"url": url})
+        assert rm.status_code == 400
+        assert rm.json()["error"]["code"] == "error.api.music.metadata_only"
+
+    # 4. /api/diagnostics/health and /health?detail=1 fail closed (503 when unset, 403 when wrong, 200 when valid)
+    monkeypatch.delenv("YOUTUBE_RESTART_TOKEN", raising=False)
+    assert client.get("/api/diagnostics/health").status_code == 503
+    assert client.get("/health", params={"detail": 1}).status_code == 503
+    monkeypatch.setenv("YOUTUBE_RESTART_TOKEN", "diag-secret")
+    assert client.get("/api/diagnostics/health").status_code == 403
+    assert client.get("/health", params={"detail": 1}, headers={"X-Petik-Admin-Token": "wrong"}).status_code == 403
+    ok_diag = client.get("/health", params={"detail": 1}, headers={"X-Petik-Admin-Token": "diag-secret"})
+    assert ok_diag.status_code == 200 and "youtubeDiagnostics" in ok_diag.json()
+
+    # 5. /api/progress enforces light rate limit
+    monkeypatch.setattr(api, "_progress_rate_limited", lambda _k: True)
+    rp = client.get("/api/progress", params={"url": "https://youtu.be/abcdefghijk"})
+    assert rp.status_code == 429
+    assert rp.json()["error"]["code"] == "error.api.rate.limit"
+
