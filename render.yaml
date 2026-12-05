@@ -42,8 +42,6 @@ services:
         value: "300"
       - key: INSPECT_MAX_CONCURRENT
         value: "4"
-      - key: YTDLP_AUTO_UPDATE
-        value: "1"
       - key: BGUTIL_POT_PROVIDER_ENABLED
         value: "1"
       - key: BGUTIL_POT_PROVIDER_URL

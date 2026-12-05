@@ -1,44 +1,44 @@
-# Petik Universal Extractor API
+# Petik Universal Extractor API (`v1.31.7`)
 
-Backend Petik berbasis FastAPI, yt-dlp, Deno/EJS, dan FFmpeg. API mendukung dua pola:
+Backend ringan berbasis FastAPI + `yt-dlp` + `gallery-dl` + `ffmpeg` untuk **Petik Downloader** dan **VideoPlayer Vocal Remover** di Render Free (512 MB RAM).
 
-- Native Petik: `POST /api/inspect` untuk memeriksa metadata, opsi format, dan URL stream progresif untuk preview video; `POST /api/download` memproses format yang dipilih.
-- Cobalt-compatible: `GET /` menampilkan daftar layanan dan `POST /` mengembalikan `status: tunnel` agar frontend lama masih dapat bekerja.
+## Peran Layanan (`PETIK_ROLE`)
 
-## Deploy lewat Render
+Satu repositori ini dipakai oleh dua service Render:
+- **`PETIK_ROLE=youtube`**: khusus YouTube (Cloudflare WARP SOCKS5 pool + BgUtils PO Token provider + rotasi identitas WARP + endpoint `/api/youtube/restart`).
+- **`PETIK_ROLE=social`**: platform sosial & web publik (TikTok, Instagram, Facebook, X/Twitter, Reddit, Pinterest, Threads, Vimeo, Dailymotion, LinkedIn, SoundCloud, serta tautan web publik non-DRM). WARP & BgUtils otomatis nonaktif pada peran ini.
 
-1. Buat atau buka repository GitHub `petik-universal-api`.
-2. Unggah seluruh isi ZIP backend ini ke root repository (bukan file ZIP-nya).
-3. Pastikan `Dockerfile`, `app.py`, `requirements.txt`, dan `render.yaml` berada langsung di root.
-4. Di Render, buka Blueprint `petik-universal-api`, lalu jalankan Manual Sync / Apply jika diminta.
-5. Tunggu deploy berstatus **Live**.
-6. Tes `https://NAMA-LAYANAN.onrender.com/health`; versi yang baru harus menampilkan `1.4.0`.
-7. Tes URL root `/`; daftar `cobalt.services` harus memuat layanan yang ditawarkan.
+## Endpoint Utama
 
-## Platform dan batas dukungan
+- `GET /` & `GET /health` — status layanan, versi (`1.31.7`), limit unduhan, dan diagnostik non-sensitif.
+- `POST /api/inspect` — membaca metadata, opsi kualitas video/audio, dan URL preview.
+- `POST /api/download` & `POST /` — mengunduh video/audio dan mengembalikan tautan token sementara `/api/file/{token}` (TTL 30 menit).
+- `POST /api/gallery/download` — mengunduh galeri/carousel (tunggal atau ZIP).
+- `GET /api/preview?url=...` — proxy preview media Range-aware (`206 Partial Content`) dengan validasi SSRF.
+- `GET /api/file/{token}` — mengunduh berkas hasil ekstraksi dengan `Content-Disposition: attachment`, MIME type lengkap, dan `Cross-Origin-Resource-Policy: cross-origin` (kompatibel penuh dengan `VideoPlayer` COEP).
+- `GET /api/progress` — status progres unduhan aktif.
+- `POST /api/youtube/restart` — restart terkontrol untuk pemulihan YouTube (mewajibkan `X-Petik-Restart-Token` bila `YOUTUBE_RESTART_TOKEN` diset).
 
-Backend mengenali YouTube, Instagram, Facebook, TikTok, X/Twitter, Reddit, Vimeo, Pinterest, SoundCloud, Telegram publik, Threads publik, serta Snapchat Spotlight. Pengenalan tautan tidak menjamin semua postingan berhasil diekstrak. Situs dapat mengganti API, membatasi IP server, membutuhkan login, atau mengubah proteksi.
+## Pembaruan Stabilitas, Keamanan & Kompatibilitas (`v1.31.7` Hardened)
 
-Batasan khusus:
+- **COEP / CORS / CORP**: Middleware global `Cross-Origin-Resource-Policy: cross-origin`, `Content-Range` pada `Access-Control-Expose-Headers`, dan MIME type lengkap di `/api/file/{token}` (`.m4a`, `.webm`, `.wav`, `.flac`, `.ogg`, `.opus`, `.mov`, `.mkv`, dll.).
+- **Stabilitas Render Free 512 MB**:
+  - Perbaikan kebocoran permanen semaphore `preview_slots` pada `/api/preview`.
+  - Fast-path video tanpa re-encode `libx264` ulang ketika `.mp4` hasil `yt-dlp` sudah memenuhi resolusi & codec H.264/AAC; saat transcode diperlukan, dimensi dipaksa genap + `-pix_fmt yuv420p` (kompatibel Safari iOS).
+  - Pemangkasan field besar tak terpakai (`automatic_captions`, `subtitles`, `heatmap`, `chapters`, `comments`, `storyboards`) sebelum caching `info`.
+  - Proteksi konkurensi file cookie YouTube antar-thread, lock pada `REDDIT_PUBLIC_DIAGNOSTICS`, pembersihan berkas sumber galeri setelah ZIP, dan penghapusan `shutil.rmtree` dari dalam `state_lock`.
+  - Pembersihan proses `wireproxy` yang gagal di `start.sh`, penurunan default `BGUTIL_MAX_HEAP_MB=160`, serta `tini` + non-root user `petik` di `Dockerfile`.
+- **Keamanan**:
+  - `POST /api/youtube/restart` bersifat fail-closed saat `YOUTUBE_RESTART_TOKEN` diset dan mengecek `inspect_slots` + `preview_slots`.
+  - `_client_key()` tidak lagi mempercayai header `CF-Connecting-IP` mentah (hanya jika `TRUST_CF_CONNECTING_IP=1`) dan tabel rate-limit dibatasi/dipangkas berkala.
+  - Validasi port `80`/`443`, IP publik ketat (termasuk tolak multicast), dan `_SafeWebRedirectHandler` pada semua preview non-proxy, serta proteksi path authority injection di `pot_telemetry.py`.
 
-- YouTube dapat tetap menolak IP server Render atau meminta autentikasi. Deno dipasang karena yt-dlp memerlukan JavaScript runtime dan EJS untuk menyelesaikan tantangan JavaScript YouTube; Deno membantu, tetapi tidak mengatasi semua pembatasan server-side.
-- Snapchat Spotlight adalah best-effort; extractor yt-dlp pernah dilaporkan gagal akibat perubahan Next.js data pada beberapa tautan.
-- Telegram hanya mendukung postingan channel/grup publik, misalnya `t.me/nama_channel/123`. Tautan privat, invite, chat pribadi, konten protected, dan `t.me/c/...` tidak didukung.
-- Threads hanya untuk postingan publik. Meta dapat mengubah struktur halaman kapan saja.
-- Media privat atau yang perlu login/cookies tidak didukung.
-- Batas file default 140 MiB, durasi 60 menit, satu proses media bersamaan, dan 20 permintaan per IP dalam lima menit.
-- Render Free dapat tidur setelah tidak aktif; permintaan pertama bisa lambat. File hasil proses disimpan sementara dan akan kedaluwarsa.
+## Menjalankan Uji Lokal
 
-## Urutan API di frontend Petik
-
-1. API khusus yang diisi pengguna (jika ada).
-2. API Petik sendiri: `https://petik-universal-api-masx.onrender.com`.
-3. Cobalt API sebagai cadangan.
-
-## Variabel lingkungan
-
-`PUBLIC_BASE_URL`, `ALLOWED_ORIGINS`, `MAX_FILE_MB`, `MAX_DURATION_SECONDS`, `FILE_TTL_SECONDS`, `MAX_CONCURRENT_DOWNLOADS`, `RATE_LIMIT_COUNT`, `RATE_LIMIT_WINDOW_SECONDS`, dan `TEMP_DIR`.
-
-## Tes
-
-Folder `tests/` berisi tes offline untuk validasi platform, endpoint inspect dan URL preview progresif, deteksi direct-media URL, endpoint download, kompatibilitas Cobalt, tunnel file, format MP3, filter durasi, dan kualitas video. Tes tiruan tidak membuktikan keberhasilan unduhan langsung dari situs sumber.
+```bash
+python3 -m unittest discover -s tests -p "test_generic_web.py" -v
+python3 -m unittest discover -s tests -p "test_youtube_recovery.py" -v
+python3 -m unittest discover -s tests -p "test_security_and_stability.py" -v
+# Dengan FastAPI & pytest terpasang:
+pytest tests/test_api.py
+```

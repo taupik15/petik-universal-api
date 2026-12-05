@@ -158,16 +158,42 @@ HOSTS = {
 app = FastAPI(title="Petik Universal Extractor API", version=APP_VERSION)
 allowed_origins = [
     item.strip()
-    for item in os.getenv("ALLOWED_ORIGINS", "https://taupik15.github.io").split(",")
+    for item in os.getenv("ALLOWED_ORIGINS", "https://taupikh1.github.io,https://taupik15.github.io").split(",")
     if item.strip()
 ]
+
+
+class _CorpHeaderMiddleware:
+    """Ensure every HTTP response carries Cross-Origin-Resource-Policy: cross-origin
+    so COEP: require-corp clients (VideoPlayer) are never blocked by missing CORP headers."""
+
+    def __init__(self, asgi_app):
+        self.app = asgi_app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        async def send_with_corp(message):
+            if message.get("type") == "http.response.start":
+                headers = list(message.get("headers") or [])
+                if not any(k.lower() == b"cross-origin-resource-policy" for k, _ in headers):
+                    headers.append((b"cross-origin-resource-policy", b"cross-origin"))
+                message = {**message, "headers": headers}
+            await send(message)
+
+        await self.app(scope, receive, send_with_corp)
+
+
+app.add_middleware(_CorpHeaderMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=allowed_origins,
     allow_credentials=False,
     allow_methods=["GET", "POST", "OPTIONS"],
     allow_headers=["*"],
-    expose_headers=["Content-Disposition", "Content-Length", "Accept-Ranges", "Retry-After"],
+    expose_headers=["Content-Disposition", "Content-Length", "Content-Range", "Accept-Ranges", "Retry-After"],
 )
 
 download_slots = threading.BoundedSemaphore(MAX_CONCURRENT)
@@ -185,6 +211,7 @@ state_lock = threading.Lock()
 preview_cache: dict[str, tuple[str, dict, float]] = {}
 
 # Reddit diagnostics retain only coarse status metadata (never URLs, cookies, or media tokens).
+REDDIT_DIAGNOSTICS_LOCK = threading.Lock()
 REDDIT_PUBLIC_DIAGNOSTICS: dict[str, object] = {
     "lastOutcome": "not-run", "lastHttpStatus": None, "lastStage": "not-started",
     "lastContentType": None, "lastBlockType": None, "updatedAt": None,
@@ -192,15 +219,16 @@ REDDIT_PUBLIC_DIAGNOSTICS: dict[str, object] = {
 
 def _set_reddit_public_diagnostics(**values) -> None:
     allowed = {"lastOutcome", "lastHttpStatus", "lastStage", "lastContentType", "lastBlockType"}
-    for key, value in values.items():
-        if key not in allowed:
-            continue
-        if key == "lastContentType" and isinstance(value, str):
-            value = value.split(";", 1)[0][:80].lower()
-        if key == "lastBlockType" and isinstance(value, str):
-            value = value[:50]
-        REDDIT_PUBLIC_DIAGNOSTICS[key] = value
-    REDDIT_PUBLIC_DIAGNOSTICS["updatedAt"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    with REDDIT_DIAGNOSTICS_LOCK:
+        for key, value in values.items():
+            if key not in allowed:
+                continue
+            if key == "lastContentType" and isinstance(value, str):
+                value = value.split(";", 1)[0][:80].lower()
+            if key == "lastBlockType" and isinstance(value, str):
+                value = value[:50]
+            REDDIT_PUBLIC_DIAGNOSTICS[key] = value
+        REDDIT_PUBLIC_DIAGNOSTICS["updatedAt"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
 # Only safe, non-sensitive YouTube diagnostics are retained in memory. Never
@@ -297,6 +325,21 @@ YOUTUBE_PROXY_USE_COUNT: dict[str, int] = {}
 YOUTUBE_PROXY_BURN_SECONDS = max(10, int(os.getenv("YOUTUBE_PROXY_BURN_SECONDS", "120") or 120))
 YOUTUBE_ROTATION_MAX_ATTEMPTS = max(1, int(os.getenv("YOUTUBE_ROTATION_MAX_ATTEMPTS", "4") or 4))
 YOUTUBE_LOCAL = threading.local()
+_BULKY_INFO_CACHE_KEYS = frozenset({
+    "automatic_captions", "subtitles", "heatmap", "chapters",
+    "comments", "storyboards",
+})
+
+
+def _compact_info_for_cache(info: dict) -> dict:
+    """Copy a yt-dlp info dict without multi-MB unused keys (captions/heatmap/comments)
+    so 512 MB Render Free instances do not OOM under load."""
+    if not isinstance(info, dict):
+        return info
+    trimmed = {k: v for k, v in info.items() if k not in _BULKY_INFO_CACHE_KEYS}
+    return copy.deepcopy(trimmed)
+
+
 youtube_preview_proxy: dict[str, str] = {}
 YOUTUBE_DOWNLOAD_INFO_TTL_SECONDS = max(0, int(os.getenv("YOUTUBE_DOWNLOAD_INFO_TTL_SECONDS", "900") or 0))
 YOUTUBE_DOWNLOAD_INFO: dict[str, tuple[dict, float]] = {}
@@ -311,8 +354,8 @@ def _remember_youtube_download_info(url: str, info: dict) -> None:
         for key, value in list(YOUTUBE_DOWNLOAD_INFO.items()):
             if value[1] <= now:
                 YOUTUBE_DOWNLOAD_INFO.pop(key, None)
-        YOUTUBE_DOWNLOAD_INFO[url] = (copy.deepcopy(info), now + YOUTUBE_DOWNLOAD_INFO_TTL_SECONDS)
-        while len(YOUTUBE_DOWNLOAD_INFO) > 12:
+        YOUTUBE_DOWNLOAD_INFO[url] = (_compact_info_for_cache(info), now + YOUTUBE_DOWNLOAD_INFO_TTL_SECONDS)
+        while len(YOUTUBE_DOWNLOAD_INFO) > 6:
             YOUTUBE_DOWNLOAD_INFO.pop(next(iter(YOUTUBE_DOWNLOAD_INFO)))
 
 
@@ -340,8 +383,8 @@ def _remember_social_info(url: str, info: dict) -> None:
         for key, value in list(SOCIAL_INFO_CACHE.items()):
             if value[1] <= now:
                 SOCIAL_INFO_CACHE.pop(key, None)
-        SOCIAL_INFO_CACHE[url] = (copy.deepcopy(info), now + SOCIAL_INFO_CACHE_TTL_SECONDS)
-        while len(SOCIAL_INFO_CACHE) > 16:
+        SOCIAL_INFO_CACHE[url] = (_compact_info_for_cache(info), now + SOCIAL_INFO_CACHE_TTL_SECONDS)
+        while len(SOCIAL_INFO_CACHE) > 8:
             SOCIAL_INFO_CACHE.pop(next(iter(SOCIAL_INFO_CACHE)))
 
 
@@ -655,19 +698,42 @@ def _base_url(request: Request) -> str:
     configured = os.getenv("RENDER_EXTERNAL_URL") or os.getenv("PUBLIC_BASE_URL")
     if configured:
         return configured.rstrip("/")
-    host = request.headers.get("x-forwarded-host") or request.headers.get("host") or str(request.url.netloc)
-    proto = request.headers.get("x-forwarded-proto", "https").split(",", 1)[0].strip()
+    raw_host = (request.headers.get("x-forwarded-host") or request.headers.get("host") or str(request.url.netloc)).split(",", 1)[0].strip()
+    host = re.sub(r"[^A-Za-z0-9.\-:\[\]]+", "", raw_host) or str(request.url.netloc)
+    raw_proto = request.headers.get("x-forwarded-proto", "https").split(",", 1)[0].strip().lower()
+    proto = raw_proto if raw_proto in {"http", "https"} else "https"
     return f"{proto}://{host}".rstrip("/")
+
+
+TRUST_CF_CONNECTING_IP = os.getenv("TRUST_CF_CONNECTING_IP", "0").strip().lower() in {"1", "true", "yes"}
+RATE_LIMIT_MAX_KEYS = 10_000
 
 
 def _client_key(request: Request) -> str:
     forwarded = request.headers.get("x-forwarded-for", "").strip()
-    return (request.headers.get("cf-connecting-ip") or (forwarded.split(",")[-1].strip() if forwarded else "") or (request.client.host if request.client else "unknown"))[:80]
+    cf_ip = request.headers.get("cf-connecting-ip", "").strip() if TRUST_CF_CONNECTING_IP else ""
+    return (cf_ip or (forwarded.split(",")[-1].strip() if forwarded else "") or (request.client.host if request.client else "unknown"))[:80]
+
+
+def _prune_rate_bucket(bucket: dict[str, deque[float]], now: float, window: int) -> None:
+    if len(bucket) < 1000:
+        return
+    for k in list(bucket.keys()):
+        q = bucket.get(k)
+        if q is None:
+            continue
+        while q and now - q[0] > window:
+            q.popleft()
+        if not q:
+            bucket.pop(k, None)
+    while len(bucket) > RATE_LIMIT_MAX_KEYS:
+        bucket.pop(next(iter(bucket)), None)
 
 
 def _rate_limited(key: str) -> bool:
     now = time.time()
     with state_lock:
+        _prune_rate_bucket(rate_events, now, RATE_LIMIT_WINDOW)
         q = rate_events[key]
         while q and now - q[0] > RATE_LIMIT_WINDOW:
             q.popleft()
@@ -680,6 +746,7 @@ def _rate_limited(key: str) -> bool:
 def _preview_rate_limited(key: str) -> bool:
     now = time.time()
     with state_lock:
+        _prune_rate_bucket(preview_rate_events, now, RATE_LIMIT_WINDOW)
         q = preview_rate_events[key]
         while q and now - q[0] > RATE_LIMIT_WINDOW:
             q.popleft()
@@ -691,11 +758,14 @@ def _preview_rate_limited(key: str) -> bool:
 
 def _cleanup_expired() -> None:
     now = time.time()
+    expired_dirs: list[Path] = []
     with state_lock:
         expired = [token for token, (_, _, expiry) in active_files.items() if expiry <= now]
         for token in expired:
             path, _, _ = active_files.pop(token)
-            shutil.rmtree(path.parent, ignore_errors=True)
+            expired_dirs.append(path.parent)
+    for folder in expired_dirs:
+        shutil.rmtree(folder, ignore_errors=True)
     # A download may legitimately run near the one-hour media-duration cap.
     # Keep abandoned in-progress folders longer than that cap before pruning.
     cutoff = now - max(FILE_TTL_SECONDS * 2, MAX_DURATION_SECONDS + 3600)
@@ -711,6 +781,18 @@ _BLOCKED_WEB_SUFFIXES = (
     ".localhost", ".local", ".internal", ".localdomain",
     ".home.arpa", ".arpa", ".lan", ".corp", ".intranet", ".test",
 )
+
+
+def _is_public_ip(ip_obj) -> bool:
+    return bool(
+        ip_obj.is_global
+        and not ip_obj.is_multicast
+        and not ip_obj.is_private
+        and not ip_obj.is_loopback
+        and not ip_obj.is_link_local
+        and not ip_obj.is_reserved
+        and not ip_obj.is_unspecified
+    )
 
 
 def _validate_public_web_url_static(parsed) -> None:
@@ -731,7 +813,7 @@ def _validate_public_web_url_static(parsed) -> None:
     except ValueError:
         addr = None
     if addr is not None:
-        if not addr.is_global:
+        if not _is_public_ip(addr):
             raise ValueError("Alamat IP privat, lokal, atau khusus tidak diperbolehkan.")
         return
     if "." not in host or any(not label or len(label) > 63 for label in host.split(".")):
@@ -749,7 +831,7 @@ def _assert_public_host_dns(url: str) -> None:
     except ValueError:
         addr = None
     if addr is not None:
-        if not addr.is_global:
+        if not _is_public_ip(addr):
             raise ValueError("Alamat IP privat, lokal, atau khusus tidak diperbolehkan.")
         return
     try:
@@ -764,7 +846,7 @@ def _assert_public_host_dns(url: str) -> None:
             ip_obj = ipaddress.ip_address(ip_text.split("%", 1)[0])
         except ValueError as exc:
             raise ValueError("Alamat IP hasil resolusi DNS tidak valid.") from exc
-        if not ip_obj.is_global:
+        if not _is_public_ip(ip_obj):
             raise ValueError("Alamat tujuan mengarah ke jaringan privat/lokal dan diblokir demi keamanan.")
 
 
@@ -964,6 +1046,9 @@ def _bgutil_provider_status() -> dict:
     }
 
 
+_YOUTUBE_COOKIE_USERS: set[int] = set()
+
+
 def _youtube_cookies_file() -> str | None:
     """Materialize optional Netscape cookies supplied through a secret env var.
 
@@ -995,6 +1080,7 @@ def _youtube_cookies_file() -> str | None:
                 handle.flush()
         finally:
             os.close(fd)
+        _YOUTUBE_COOKIE_USERS.add(threading.get_ident())
         return str(YOUTUBE_COOKIE_PATH)
 
 
@@ -1003,8 +1089,11 @@ def _youtube_cookie_configured() -> bool:
 
 
 def _cleanup_youtube_cookie_file() -> None:
-    """Remove the ephemeral materialized cookie jar after a YouTube operation."""
+    """Remove the ephemeral materialized cookie jar after the last active YouTube job finishes."""
     with YOUTUBE_COOKIE_LOCK:
+        _YOUTUBE_COOKIE_USERS.discard(threading.get_ident())
+        if _YOUTUBE_COOKIE_USERS:
+            return
         try:
             YOUTUBE_COOKIE_PATH.unlink(missing_ok=True)
         except OSError:
@@ -1165,12 +1254,13 @@ def _cache_youtube_info(url: str, info: dict) -> None:
     if YOUTUBE_INFO_CACHE_TTL_SECONDS <= 0:
         return
     now = time.monotonic()
+    cap = min(YOUTUBE_INFO_CACHE_MAX, 16)
     with state_lock:
         for key, value in list(YOUTUBE_INFO_CACHE.items()):
             if value[1] <= now:
                 YOUTUBE_INFO_CACHE.pop(key, None)
-        YOUTUBE_INFO_CACHE[url] = (copy.deepcopy(info), now + YOUTUBE_INFO_CACHE_TTL_SECONDS)
-        while len(YOUTUBE_INFO_CACHE) > YOUTUBE_INFO_CACHE_MAX:
+        YOUTUBE_INFO_CACHE[url] = (_compact_info_for_cache(info), now + YOUTUBE_INFO_CACHE_TTL_SECONDS)
+        while len(YOUTUBE_INFO_CACHE) > cap:
             YOUTUBE_INFO_CACHE.pop(next(iter(YOUTUBE_INFO_CACHE)))
 
 
@@ -2113,21 +2203,24 @@ def _available_options(info: dict, platform: str) -> tuple[list[dict], list[dict
 
 
 def _safe_preview_url(value) -> str | None:
-    """Accept only public HTTP(S) media URLs suitable for browser direct links."""
+    """Accept only public HTTP(S) media URLs on standard ports suitable for browser direct links."""
     if not isinstance(value, str) or len(value) > 8192:
         return None
     try:
         parsed = urlparse(value.strip())
         if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.password:
             return None
+        port = parsed.port
+        if port is not None and port not in (80, 443):
+            return None
         host = parsed.hostname.rstrip(".").lower()
-        if host == "localhost" or host.endswith((".localhost", ".local", ".internal", ".test")):
+        if not host or host == "localhost" or host.endswith(_BLOCKED_WEB_SUFFIXES):
             return None
         try:
             address = ipaddress.ip_address(host)
         except ValueError:
             address = None
-        if address is not None and not address.is_global:
+        if address is not None and not _is_public_ip(address):
             return None
         return value.strip()
     except Exception:
@@ -3684,11 +3777,37 @@ def _transcode_media_file(path: Path, media_type: str, settings: dict, max_bytes
             return path
         height = None if quality == "max" else int(quality)
         output_ext = ".mp4" if requested_format == "mp4" or height else suffix
+        # Skip costly software libx264 re-encoding when yt-dlp already delivered a compliant MP4
+        # at or below the requested height (saves minutes of CPU and avoids 512 MB OOM on Render Free).
+        if output_ext == ".mp4" and suffix == ".mp4":
+            try:
+                probe = subprocess.run(
+                    [
+                        "ffprobe", "-v", "error", "-show_entries",
+                        "stream=codec_type,codec_name,height", "-of", "json", str(path),
+                    ],
+                    capture_output=True, text=True, timeout=15, check=False,
+                )
+                if probe.returncode == 0 and probe.stdout:
+                    streams = json.loads(probe.stdout).get("streams") or []
+                    v_streams = [s for s in streams if s.get("codec_type") == "video"]
+                    a_streams = [s for s in streams if s.get("codec_type") == "audio"]
+                    v_ok = bool(v_streams) and all(str(s.get("codec_name") or "").lower() in {"h264", "avc1"} for s in v_streams)
+                    a_ok = all(str(s.get("codec_name") or "").lower() in {"aac", "mp3"} for s in a_streams)
+                    max_h = max((int(s.get("height") or 0) for s in v_streams), default=0)
+                    h_ok = (height is None) or (0 < max_h <= height)
+                    if v_ok and a_ok and h_ok:
+                        return path
+            except Exception:
+                pass
         output = path.with_name(path.stem + "-petik" + output_ext)
         if height:
-            args += ["-vf", f"scale=w='min(iw,iw*{height}/ih)':h='min(ih,{height})':force_original_aspect_ratio=decrease"]
+            # Force even width/height so libx264 never fails on odd-dimension social videos.
+            args += ["-vf", f"scale=w='trunc(min(iw,iw*{height}/ih)/2)*2':h='trunc(min(ih,{height})/2)*2':force_original_aspect_ratio=decrease"]
+        else:
+            args += ["-vf", "scale=w='trunc(iw/2)*2':h='trunc(ih/2)*2'"]
         if output_ext == ".mp4":
-            args += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart"]
+            args += ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast", "-crf", "23", "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart"]
         else:
             args += ["-c", "copy"]
         args += [str(output)]
@@ -5737,8 +5856,8 @@ def restart_youtube_service(request: Request):
     expected = (os.getenv("YOUTUBE_RESTART_TOKEN") or "").strip()
     supplied = (request.headers.get("x-petik-restart-token") or "").strip()
     token_ok = bool(expected) and bool(supplied) and secrets.compare_digest(expected, supplied)
-    if supplied and expected and not token_ok:
-        return _restart_error(403, "restart.bad_token", "Kode restart salah.")
+    if expected and not token_ok:
+        return _restart_error(403, "restart.bad_token", "Kode restart wajib dan harus cocok.")
     uptime = time.monotonic() - APP_STARTED_MONOTONIC
     min_uptime = 60 if token_ok else RESTART_MIN_UPTIME_SECONDS
     if uptime < min_uptime:
@@ -5746,9 +5865,13 @@ def restart_youtube_service(request: Request):
         return _restart_error(409, "restart.too_soon", f"Server baru saja menyala. Tunggu sekitar {wait} detik sebelum restart lagi.", wait)
     if not token_ok and not _youtube_recent_block_state():
         return _restart_error(409, "restart.not_needed", "Restart tidak diperlukan: tidak ada kegagalan bot-check/429 YouTube yang baru.")
-    busy = getattr(download_slots, "_value", MAX_CONCURRENT) < MAX_CONCURRENT
+    busy = (
+        getattr(download_slots, "_value", MAX_CONCURRENT) < MAX_CONCURRENT
+        or getattr(inspect_slots, "_value", INSPECT_MAX_CONCURRENT) < INSPECT_MAX_CONCURRENT
+        or getattr(preview_slots, "_value", PREVIEW_MAX_CONCURRENT) < PREVIEW_MAX_CONCURRENT
+    )
     if busy:
-        return _restart_error(409, "restart.busy", "Server sedang memproses unduhan. Coba lagi sebentar lagi.", 15)
+        return _restart_error(409, "restart.busy", "Server sedang memproses unduhan atau pemeriksaan. Coba lagi sebentar lagi.", 15)
     with _restart_lock:
         if _restart_scheduled:
             return JSONResponse({"success": True, "status": "restarting", "bootId": BOOT_ID, "estimatedSeconds": 60})
@@ -5956,10 +6079,26 @@ def preview_media(request: Request, url: str):
     if not preview_slots.acquire(blocking=False):
         return _error("error.api.rate.limit", "Pratinjau sedang sibuk. Coba lagi sebentar.", 429)
     upstream = None
+    slot_released = False
+    slot_lock = threading.Lock()
+
+    def release_slot() -> None:
+        nonlocal slot_released
+        with slot_lock:
+            if slot_released:
+                return
+            slot_released = True
+        try:
+            if upstream is not None:
+                upstream.close()
+        except Exception:
+            pass
+        preview_slots.release()
+
     try:
         normalised, error = _normalise_request({"url": url})
         if error:
-            preview_slots.release()
+            release_slot()
             return error
         source_url, _platform = normalised
         media_url, upstream_headers = _preview_source(source_url)
@@ -5971,20 +6110,13 @@ def preview_media(request: Request, url: str):
         if yt_proxy:
             upstream = _HttpxUpstream(media_url, headers, yt_proxy)
         else:
-            if _platform == "web":
-                _assert_public_host_dns(media_url)
-                req = urllib.request.Request(media_url, headers=headers, method="GET")
-                opener = urllib.request.build_opener(_SafeWebRedirectHandler())
-                try:
-                    upstream = opener.open(req, timeout=30)
-                except urllib.error.HTTPError as exc:
-                    upstream = exc
-            else:
-                req = urllib.request.Request(media_url, headers=headers, method="GET")
-                try:
-                    upstream = urllib.request.urlopen(req, timeout=30)
-                except urllib.error.HTTPError as exc:
-                    upstream = exc
+            _assert_public_host_dns(media_url)
+            req = urllib.request.Request(media_url, headers=headers, method="GET")
+            opener = urllib.request.build_opener(_SafeWebRedirectHandler())
+            try:
+                upstream = opener.open(req, timeout=30)
+            except urllib.error.HTTPError as exc:
+                upstream = exc
         status = getattr(upstream, "status", 200)
         raw_ct = (upstream.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
         if _is_direct_preview_stream_url(source_url, _platform) and (
@@ -6022,15 +6154,23 @@ def preview_media(request: Request, url: str):
                         break
                     yield chunk
             finally:
-                upstream.close()
-                preview_slots.release()
+                release_slot()
+        bg_task = None
+        try:
+            from starlette.background import BackgroundTask
+            bg_task = BackgroundTask(release_slot)
+        except Exception:
+            bg_task = None
+        if bg_task is not None:
+            return StreamingResponse(stream(), status_code=status, headers=response_headers, media_type=None, background=bg_task)
         return StreamingResponse(stream(), status_code=status, headers=response_headers, media_type=None)
     except Exception as exc:
-        if upstream is not None:
-            try: upstream.close()
-            except Exception: pass
-        preview_slots.release()
-        return JSONResponse({"success": False, "error": str(exc)[:300]}, status_code=502)
+        release_slot()
+        return JSONResponse(
+            {"success": False, "error": str(exc)[:300]},
+            status_code=502,
+            headers={"Cross-Origin-Resource-Policy": "cross-origin"},
+        )
 
 @app.get("/api/diagnostics/youtube-network")
 def youtube_network_diagnostics(request: Request):
@@ -6224,6 +6364,11 @@ def download_gallery(payload: dict, request: Request):
                     suffix = file_path.suffix.lower()
                     prefix = "video" if suffix in VIDEO_EXTENSIONS else "audio" if suffix in AUDIO_EXTENSIONS else "foto"
                     bundle.write(file_path, arcname=f"{prefix}-{index:03d}{suffix}")
+            for file_path in files:
+                try:
+                    file_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
             token = _store_file(archive, "petik-media.zip")
             job_dir = None
             return {"status": "tunnel", "url": f"{_base_url(request)}/api/file/{token}",
@@ -6236,7 +6381,7 @@ def download_gallery(payload: dict, request: Request):
             suffix = file_path.suffix.lower()
             prefix = "video" if suffix in VIDEO_EXTENSIONS else "audio" if suffix in AUDIO_EXTENSIONS else "foto"
             target = single_dir / (file_path.name[:140] or f"{prefix}-{index:03d}{suffix}")
-            shutil.copy2(file_path, target)
+            shutil.move(str(file_path), str(target))
             token = _store_file(target, target.name)
             file_results.append({"url": f"{_base_url(request)}/api/file/{token}", "filename": target.name})
         shutil.rmtree(job_dir, ignore_errors=True)
@@ -6313,19 +6458,51 @@ def download_progress(url: str, mode: str = "video"):
     )
 
 
+_FILE_MEDIA_TYPES = {
+    ".mp3": "audio/mpeg",
+    ".m4a": "audio/mp4",
+    ".wav": "audio/wav",
+    ".flac": "audio/flac",
+    ".ogg": "audio/ogg",
+    ".opus": "audio/opus",
+    ".aac": "audio/aac",
+    ".weba": "audio/webm",
+    ".mp4": "video/mp4",
+    ".m4v": "video/mp4",
+    ".webm": "video/webm",
+    ".mov": "video/quicktime",
+    ".mkv": "video/x-matroska",
+    ".zip": "application/zip",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+}
+
+
 def _expired_file_response(request: Request, message: str, status_code: int):
     # A browser tapping the Unduh link should see a readable page, not raw JSON.
     if "text/html" in (request.headers.get("accept") or ""):
+        safe_msg = html_lib.escape(str(message or ""))
         page = (
             "<!doctype html><html lang=id><meta charset=utf-8>"
             "<meta name=viewport content='width=device-width,initial-scale=1'>"
             "<title>Petik</title><body style=\"font-family:system-ui,sans-serif;background:#f5f1ea;"
             "color:#3b2a1d;display:grid;place-items:center;min-height:100vh;margin:0;padding:24px;text-align:center\">"
-            f"<div><h2>Berkas tidak tersedia</h2><p>{message}</p>"
+            f"<div><h2>Berkas tidak tersedia</h2><p>{safe_msg}</p>"
             "<p>Kembali ke Petik, tekan Simpan lagi, lalu unduh sebelum link kedaluwarsa.</p></div></body></html>"
         )
-        return HTMLResponse(page, status_code=status_code, headers={"Cache-Control": "no-store"})
-    return JSONResponse({"success": False, "error": message}, status_code=status_code)
+        return HTMLResponse(
+            page,
+            status_code=status_code,
+            headers={"Cache-Control": "no-store", "Cross-Origin-Resource-Policy": "cross-origin"},
+        )
+    return JSONResponse(
+        {"success": False, "error": message},
+        status_code=status_code,
+        headers={"Cross-Origin-Resource-Policy": "cross-origin"},
+    )
 
 
 @app.get("/api/file/{token}")
@@ -6341,7 +6518,7 @@ def download_file(token: str, request: Request):
         shutil.rmtree(path.parent, ignore_errors=True)
         return _expired_file_response(request, "Berkas sudah kedaluwarsa.", 410)
     suffix = path.suffix.lower()
-    media_type = "audio/mpeg" if suffix == ".mp3" else "video/mp4" if suffix in {".mp4", ".m4v"} else "application/zip" if suffix == ".zip" else "image/jpeg" if suffix in {".jpg", ".jpeg"} else "image/png" if suffix == ".png" else "application/octet-stream"
+    media_type = _FILE_MEDIA_TYPES.get(suffix, "application/octet-stream")
     # Explicit attachment header is important for cross-origin links on iOS:
     # the HTML download attribute may be ignored for a different origin, while
     # Content-Disposition remains the browser's authoritative download signal.
@@ -6359,6 +6536,7 @@ def download_file(token: str, request: Request):
             "Cache-Control": "private, no-store, max-age=0",
             "X-Content-Type-Options": "nosniff",
             "Pragma": "no-cache",
+            "Cross-Origin-Resource-Policy": "cross-origin",
         },
         content_disposition_type="attachment",
     )

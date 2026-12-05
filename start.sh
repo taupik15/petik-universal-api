@@ -72,7 +72,8 @@ warp_start_tunnel() {
   } > wireproxy.conf
   # Cap Go heap: Render Free has only 512 MB shared with Python, deno and ffmpeg.
   GOMEMLIMIT="${WARP_GOMEMLIMIT:-24MiB}" GOGC=50 wireproxy -c wireproxy.conf >"/tmp/petik-wireproxy-$slot.log" 2>&1 &
-  echo $! > wireproxy.pid
+  wp_pid=$!
+  echo "$wp_pid" > wireproxy.pid
   i=0
   while [ "$i" -lt 15 ]; do
     trace="$(curl -fsS --max-time 6 --socks5-hostname "127.0.0.1:${port}" https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null || true)"
@@ -84,6 +85,8 @@ warp_start_tunnel() {
     i=$((i + 1))
     sleep 1
   done
+  kill "$wp_pid" 2>/dev/null || true
+  rm -f wireproxy.pid
   return 1
 }
 
@@ -120,7 +123,7 @@ if [ "$BGUTIL_ENABLED" = "1" ] && command -v deno >/dev/null 2>&1 && [ -f "$BGUT
   echo "[Petik] Starting private BgUtils PO Token provider on ${BGUTIL_HOST}:${BGUTIL_PORT}"
   (
     cd "$BGUTIL_DIR/node_modules" || exit 1
-    exec deno run --v8-flags="--max-old-space-size=${BGUTIL_MAX_HEAP_MB:-256}" --allow-env --allow-net --allow-ffi=. --allow-read=. \
+    exec deno run --v8-flags="--max-old-space-size=${BGUTIL_MAX_HEAP_MB:-160}" --allow-env --allow-net --allow-ffi=. --allow-read=. \
       ../src/main.ts --host "$BGUTIL_HOST" --port "$BGUTIL_PORT"
   ) >/tmp/petik-bgutil-provider.log 2>&1 &
   BGUTIL_PID=$!

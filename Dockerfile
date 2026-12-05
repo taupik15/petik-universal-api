@@ -8,7 +8,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 # Native build/runtime libraries are used by BgUtils' Deno npm:canvas dependency.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ffmpeg ca-certificates curl git unzip \
+    ffmpeg ca-certificates curl git unzip tini \
     build-essential pkg-config python3 \
     libcairo2-dev libpango1.0-dev libjpeg-dev libgif-dev librsvg2-dev \
     && rm -rf /var/lib/apt/lists/*
@@ -50,8 +50,13 @@ COPY app.py ./app.py
 COPY pot_telemetry.py ./pot_telemetry.py
 COPY start.sh ./start.sh
 COPY warp_rotate.sh ./warp_rotate.sh
-RUN chmod 755 ./start.sh ./warp_rotate.sh
+RUN chmod 755 ./start.sh ./warp_rotate.sh \
+    && useradd -m -u 10001 -s /bin/sh petik \
+    && chown -R petik:petik /app
 
+USER petik
 EXPOSE 10000
+# Use tini as PID 1 to reap backgrounded wireproxy/rotation subshells cleanly.
+ENTRYPOINT ["/usr/bin/tini", "--"]
 # Start the BgUtils service on container loopback only, then start the API.
 CMD ["sh", "/app/start.sh"]

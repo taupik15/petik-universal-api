@@ -15,7 +15,7 @@ from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlsplit
-from urllib.request import Request, urlopen
+from urllib.request import ProxyHandler, Request, build_opener, urlopen
 
 
 class Metrics:
@@ -128,6 +128,13 @@ def make_handler(upstream: str, metrics: Metrics):
             self._forward()
 
         def _forward(self):
+            if not self.path.startswith("/") or self.path.startswith("//"):
+                self._send(400, b'{"error":"invalid_path"}')
+                return
+            try:
+                self.connection.settimeout(15)
+            except Exception:
+                pass
             try:
                 length = int(self.headers.get("Content-Length", "0") or 0)
             except ValueError:
@@ -145,12 +152,13 @@ def make_handler(upstream: str, metrics: Metrics):
             # The upstream path is forwarded but never included in logs/metrics.
             url = upstream + self.path
             request = Request(url, data=body, headers=headers, method=self.command)
+            opener = build_opener(ProxyHandler({}))
             status = 502
             response_body = b'{"error":"provider_unreachable"}'
             content_type = "application/json"
             started = time.monotonic()
             try:
-                with urlopen(request, timeout=35) as response:
+                with opener.open(request, timeout=35) as response:
                     status = int(response.status)
                     response_body = response.read(1024 * 1024)
                     content_type = response.headers.get("Content-Type", content_type)
