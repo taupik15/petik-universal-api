@@ -4,6 +4,7 @@ import os
 import copy
 import base64
 import binascii
+import hashlib
 import ipaddress
 import re
 import json
@@ -38,11 +39,16 @@ except ImportError:
     HAS_CURL_CFFI = False
 
 from fastapi import FastAPI, Request
+try:
+    from fastapi.exceptions import RequestValidationError
+except Exception:
+    class RequestValidationError(Exception):
+        pass
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from yt_dlp import YoutubeDL
 
-APP_VERSION = "1.31.7"
+APP_VERSION = "1.32.0"
 MAX_GALLERY_ITEMS = max(1, min(30, int(os.getenv("MAX_GALLERY_ITEMS", "20"))))
 MAX_GALLERY_SOURCE_ITEMS = MAX_GALLERY_ITEMS * 2  # Mixed carousels can contain video entries between photos.
 MAX_GALLERY_FILE_BYTES = int(os.getenv("MAX_GALLERY_FILE_MB", "20")) * 1024 * 1024
@@ -53,15 +59,24 @@ THREADS_PAGE_HOSTS = {"threads.net", "threads.com"}
 THREADS_MEDIA_SUFFIXES = (".cdninstagram.com", ".fbcdn.net", ".threads.net", ".threads.com", ".fbsbx.com")
 SOCIAL_MEDIA_SUFFIXES = (".cdninstagram.com", ".fbcdn.net", ".fbsbx.com")
 INSTAGRAM_GRAPHQL_DOC_ID = "27130156389949648"  # Current public post query used by yt-dlp InstagramIE
-THREADS_MAX_PAGE_BYTES = 3 * 1024 * 1024
+MAX_PUBLIC_HTML_BYTES = 3 * 1024 * 1024
+THREADS_MAX_PAGE_BYTES = MAX_PUBLIC_HTML_BYTES
 THREADS_CRAWLER_UA = "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)"
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif", ".heic"}
 AUDIO_EXTENSIONS = {".mp3", ".m4a", ".aac", ".wav", ".flac", ".ogg", ".opus", ".weba", ".wma"}
-FILE_TTL_SECONDS = int(os.getenv("FILE_TTL_SECONDS", "1800"))
+FILE_TTL_SECONDS = int(os.getenv("FILE_TTL_SECONDS", "600"))
+MAX_TEMP_TOTAL_MB = max(64, int(os.getenv("MAX_TEMP_TOTAL_MB", "350") or 350))
+MAX_TEMP_TOTAL_BYTES = MAX_TEMP_TOTAL_MB * 1024 * 1024
 RATE_LIMIT_COUNT = max(1, int(os.getenv("RATE_LIMIT_COUNT", "40")))
 RATE_LIMIT_WINDOW = max(60, int(os.getenv("RATE_LIMIT_WINDOW_SECONDS", "300")))
-PREVIEW_MAX_CONCURRENT = max(2, int(os.getenv("PREVIEW_MAX_CONCURRENT", "6")))
+PREVIEW_MAX_CONCURRENT = max(2, int(os.getenv("PREVIEW_MAX_CONCURRENT", "3")))
 PREVIEW_RATE_COUNT = max(30, int(os.getenv("PREVIEW_RATE_COUNT", "240")))
+PREVIEW_MAX_STREAM_BYTES = max(1, int(os.getenv("PREVIEW_MAX_STREAM_MB", "100") or 100)) * 1024 * 1024
+PREVIEW_MAX_STREAM_SECONDS = max(10, int(os.getenv("PREVIEW_MAX_STREAM_SECONDS", "180") or 180))
+PREVIEW_CACHE_MAX_ENTRIES = 128
+DOWNLOAD_PROGRESS_MAX_ENTRIES = 256
+PROGRESS_RATE_COUNT = max(60, int(os.getenv("PROGRESS_RATE_COUNT", "360")))
+MAX_JSON_BODY_BYTES = max(1024, int(os.getenv("MAX_JSON_BODY_BYTES", str(64 * 1024)) or (64 * 1024)))
 TEMP_ROOT = Path(os.getenv("TEMP_DIR", "/tmp/petik-media"))
 TEMP_ROOT.mkdir(parents=True, exist_ok=True)
 
@@ -103,22 +118,22 @@ def _role_limits(role: str, environ: dict[str, str] | None = None) -> dict[str, 
     env = os.environ if environ is None else environ
     if role == "youtube":
         return {
-            "max_file_mb": _read_env_int(env, "YOUTUBE_MAX_FILE_MB", 512, 1, 8192),
+            "max_file_mb": _read_env_int(env, "YOUTUBE_MAX_FILE_MB", 200, 1, 8192),
             "max_duration_seconds": _read_env_int(env, "YOUTUBE_MAX_DURATION_SECONDS", 7200, 60, 43200),
-            "max_concurrent_downloads": _read_env_int(env, "YOUTUBE_MAX_CONCURRENT_DOWNLOADS", 2, 1, 4),
+            "max_concurrent_downloads": _read_env_int(env, "YOUTUBE_MAX_CONCURRENT_DOWNLOADS", 1, 1, 4),
             "transcode_timeout_seconds": _read_env_int(env, "YOUTUBE_TRANSCODE_TIMEOUT_SECONDS", 900, 60, 3600),
         }
     if role == "social":
         return {
             "max_file_mb": _read_env_int(env, "SOCIAL_MAX_FILE_MB", 140, 1, 4096),
             "max_duration_seconds": _read_env_int(env, "SOCIAL_MAX_DURATION_SECONDS", 3600, 60, 43200),
-            "max_concurrent_downloads": _read_env_int(env, "SOCIAL_MAX_CONCURRENT_DOWNLOADS", 2, 1, 4),
+            "max_concurrent_downloads": _read_env_int(env, "SOCIAL_MAX_CONCURRENT_DOWNLOADS", 1, 1, 4),
             "transcode_timeout_seconds": _read_env_int(env, "SOCIAL_TRANSCODE_TIMEOUT_SECONDS", 240, 60, 1800),
         }
     return {
         "max_file_mb": _read_env_int(env, "MAX_FILE_MB", 140, 1, 8192),
         "max_duration_seconds": _read_env_int(env, "MAX_DURATION_SECONDS", 3600, 60, 43200),
-        "max_concurrent_downloads": _read_env_int(env, "MAX_CONCURRENT_DOWNLOADS", 2, 1, 4),
+        "max_concurrent_downloads": _read_env_int(env, "MAX_CONCURRENT_DOWNLOADS", 1, 1, 4),
         "transcode_timeout_seconds": _read_env_int(env, "TRANSCODE_TIMEOUT_SECONDS", 240, 60, 3600),
     }
 
@@ -163,6 +178,81 @@ allowed_origins = [
 ]
 
 
+class _BodyTooLargeError(Exception):
+    pass
+
+
+class _BodySizeLimitMiddleware:
+    """Reject oversized JSON/POST request bodies early with HTTP 413 to protect RAM."""
+
+    def __init__(self, asgi_app, max_bytes: int | None = None):
+        self.app = asgi_app
+        self.max_bytes = max_bytes
+
+    async def _send_413(self, send, limit: int) -> None:
+        kb = max(1, limit // 1024)
+        payload = json.dumps(
+            {
+                "status": "error",
+                "error": {
+                    "code": "error.api.request.too_large",
+                    "context": {"message": f"Ukuran permintaan terlalu besar (maksimal {kb} KB)."},
+                },
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
+        await send({
+            "type": "http.response.start",
+            "status": 413,
+            "headers": [
+                (b"content-type", b"application/json"),
+                (b"content-length", str(len(payload)).encode("ascii")),
+                (b"cross-origin-resource-policy", b"cross-origin"),
+            ],
+        })
+        await send({"type": "http.response.body", "body": payload})
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http" or scope.get("method", "").upper() not in {"POST", "PUT", "PATCH"}:
+            await self.app(scope, receive, send)
+            return
+        limit = self.max_bytes if self.max_bytes is not None else MAX_JSON_BODY_BYTES
+        for raw_key, raw_value in scope.get("headers") or ():
+            if raw_key.lower() == b"content-length":
+                try:
+                    if int(raw_value.decode("ascii").strip()) > limit:
+                        await self._send_413(send, limit)
+                        return
+                except (ValueError, UnicodeDecodeError):
+                    pass
+                break
+
+        received = 0
+        response_started = False
+
+        async def limited_receive():
+            nonlocal received
+            message = await receive()
+            if message.get("type") == "http.request":
+                body = message.get("body") or b""
+                received += len(body)
+                if received > limit:
+                    raise _BodyTooLargeError()
+            return message
+
+        async def tracked_send(message):
+            nonlocal response_started
+            if message.get("type") == "http.response.start":
+                response_started = True
+            await send(message)
+
+        try:
+            await self.app(scope, limited_receive, tracked_send)
+        except _BodyTooLargeError:
+            if not response_started:
+                await self._send_413(send, limit)
+
+
 class _CorpHeaderMiddleware:
     """Ensure every HTTP response carries Cross-Origin-Resource-Policy: cross-origin
     so COEP: require-corp clients (VideoPlayer) are never blocked by missing CORP headers."""
@@ -186,6 +276,7 @@ class _CorpHeaderMiddleware:
         await self.app(scope, receive, send_with_corp)
 
 
+app.add_middleware(_BodySizeLimitMiddleware)
 app.add_middleware(_CorpHeaderMiddleware)
 app.add_middleware(
     CORSMiddleware,
@@ -198,13 +289,14 @@ app.add_middleware(
 
 download_slots = threading.BoundedSemaphore(MAX_CONCURRENT)
 # Link inspection uses an independent pool so metadata checks cannot consume download slots.
-INSPECT_MAX_CONCURRENT = max(1, min(8, int(os.getenv("INSPECT_MAX_CONCURRENT", "4"))))
+INSPECT_MAX_CONCURRENT = max(1, min(8, int(os.getenv("INSPECT_MAX_CONCURRENT", "2"))))
 inspect_slots = threading.BoundedSemaphore(INSPECT_MAX_CONCURRENT)
 # Preview punya jatah sendiri: Safari/iOS mengirim banyak request Range paralel
 # untuk satu video. Kalau berbagi slot (1) dan limit (20/5 menit) dengan unduhan,
 # preview langsung kena 429 dan video tidak bisa diputar.
 preview_slots = threading.BoundedSemaphore(PREVIEW_MAX_CONCURRENT)
 preview_rate_events: dict[str, deque[float]] = defaultdict(deque)
+progress_rate_events: dict[str, deque[float]] = defaultdict(deque)
 active_files: dict[str, tuple[Path, str, float]] = {}
 rate_events: dict[str, deque[float]] = defaultdict(deque)
 state_lock = threading.Lock()
@@ -212,22 +304,43 @@ preview_cache: dict[str, tuple[str, dict, float]] = {}
 
 # Reddit diagnostics retain only coarse status metadata (never URLs, cookies, or media tokens).
 REDDIT_DIAGNOSTICS_LOCK = threading.Lock()
+REDDIT_LOCAL = threading.local()
 REDDIT_PUBLIC_DIAGNOSTICS: dict[str, object] = {
     "lastOutcome": "not-run", "lastHttpStatus": None, "lastStage": "not-started",
     "lastContentType": None, "lastBlockType": None, "updatedAt": None,
 }
 
+
+def _reset_reddit_request_diagnostics() -> None:
+    REDDIT_LOCAL.diag = {
+        "lastOutcome": "not-run", "lastHttpStatus": None, "lastStage": "not-started",
+        "lastContentType": None, "lastBlockType": None,
+    }
+
+
+def _get_reddit_request_diagnostics() -> dict[str, object]:
+    diag = getattr(REDDIT_LOCAL, "diag", None)
+    return dict(diag) if isinstance(diag, dict) else {}
+
+
 def _set_reddit_public_diagnostics(**values) -> None:
     allowed = {"lastOutcome", "lastHttpStatus", "lastStage", "lastContentType", "lastBlockType"}
+    cleaned: dict[str, object] = {}
+    for key, value in values.items():
+        if key not in allowed:
+            continue
+        if key == "lastContentType" and isinstance(value, str):
+            value = value.split(";", 1)[0][:80].lower()
+        if key == "lastBlockType" and isinstance(value, str):
+            value = value[:50]
+        cleaned[key] = value
+    local_diag = getattr(REDDIT_LOCAL, "diag", None)
+    if not isinstance(local_diag, dict):
+        local_diag = {}
+        REDDIT_LOCAL.diag = local_diag
+    local_diag.update(cleaned)
     with REDDIT_DIAGNOSTICS_LOCK:
-        for key, value in values.items():
-            if key not in allowed:
-                continue
-            if key == "lastContentType" and isinstance(value, str):
-                value = value.split(";", 1)[0][:80].lower()
-            if key == "lastBlockType" and isinstance(value, str):
-                value = value[:50]
-            REDDIT_PUBLIC_DIAGNOSTICS[key] = value
+        REDDIT_PUBLIC_DIAGNOSTICS.update(cleaned)
         REDDIT_PUBLIC_DIAGNOSTICS["updatedAt"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
@@ -235,8 +348,8 @@ def _set_reddit_public_diagnostics(**values) -> None:
 # store source URLs, cookies, visitor data, PO Tokens, or signed media URLs.
 # yt-dlp 2026.11.23's maintained anonymous defaults are tv_samsung + visionos.
 # "default" delegates that set to yt-dlp so it can evolve with upstream releases.
-# mweb remains an explicit PO-token route when BgUtils/WPC is ready.
-YOUTUBE_CLIENTS_WITH_PROVIDER = ("mweb",)
+# mweb, web_safari, web and web_embedded route PO Tokens through BgUtils/telemetry.
+YOUTUBE_CLIENTS_WITH_PROVIDER = ("mweb", "web_safari", "web", "web_embedded")
 # v1.31: deliberate, small chain instead of blind cycling through five clients.
 # mweb first (the PO-Token workflow; dropped automatically when no provider is
 # ready), then web_safari, then tv_samsung (anonymous yt-dlp default). visionos,
@@ -244,7 +357,7 @@ YOUTUBE_CLIENTS_WITH_PROVIDER = ("mweb",)
 # they failed with the same bot_check and web_embedded cannot serve every video.
 YOUTUBE_CLIENT_FALLBACKS = ("mweb", "web_safari", "tv_samsung")
 YOUTUBE_EXTRA_CLIENT_ALLOWLIST = {
-    "tv_samsung", "visionos", "ios_producer", "web_safari", "tv_downgraded", "tv_simply",
+    "tv_samsung", "tv", "visionos", "ios_producer", "web_safari", "tv_downgraded", "tv_simply",
     "web", "web_embedded",
 }
 # Stop client cycling after this many consecutive bot_check results from distinct clients.
@@ -522,6 +635,10 @@ def _burn_youtube_proxy(proxy: str | None) -> None:
     match = re.fullmatch(r"socks5h?://127\.0\.0\.1:(\d{2,5})", proxy)
     if match:
         _warp_signal(f"rotate-{match.group(1)}")
+    try:
+        _bgutil_invalidate_tokens()
+    except Exception:
+        pass
 
 
 def _youtube_proxy_health() -> dict:
@@ -596,11 +713,31 @@ class _HttpxUpstream:
     """Minimal urllib-like response wrapper so /api/preview can stream through a proxy."""
 
     def __init__(self, url: str, headers: dict, proxy: str, timeout: float = 30.0):
-        self._client = httpx.Client(proxy=proxy, timeout=httpx.Timeout(timeout, connect=15.0), follow_redirects=True)
+        self._client = httpx.Client(proxy=proxy, timeout=httpx.Timeout(timeout, connect=15.0), follow_redirects=False)
+        self._response = None
         try:
-            request = self._client.build_request("GET", url, headers=headers)
-            self._response = self._client.send(request, stream=True)
+            current = url
+            for _ in range(6):
+                _validate_public_web_url_static(urlparse(current))
+                request = self._client.build_request("GET", current, headers=headers)
+                resp = self._client.send(request, stream=True)
+                if resp.status_code in (301, 302, 303, 307, 308):
+                    location = resp.headers.get("location")
+                    resp.close()
+                    if not location:
+                        raise RuntimeError("Upstream mengirim pengalihan tanpa alamat tujuan.")
+                    current = urljoin(current, location)
+                    continue
+                self._response = resp
+                break
+            if self._response is None:
+                raise RuntimeError("Terlalu banyak pengalihan pada sumber pratinjau.")
         except Exception:
+            if self._response is not None:
+                try:
+                    self._response.close()
+                except Exception:
+                    pass
             self._client.close()
             raise
         self.status = self._response.status_code
@@ -706,13 +843,20 @@ def _base_url(request: Request) -> str:
 
 
 TRUST_CF_CONNECTING_IP = os.getenv("TRUST_CF_CONNECTING_IP", "0").strip().lower() in {"1", "true", "yes"}
+TRUSTED_PROXY_HOPS = max(1, min(10, int(os.getenv("TRUSTED_PROXY_HOPS", "1") or 1)))
 RATE_LIMIT_MAX_KEYS = 10_000
 
 
 def _client_key(request: Request) -> str:
     forwarded = request.headers.get("x-forwarded-for", "").strip()
     cf_ip = request.headers.get("cf-connecting-ip", "").strip() if TRUST_CF_CONNECTING_IP else ""
-    return (cf_ip or (forwarded.split(",")[-1].strip() if forwarded else "") or (request.client.host if request.client else "unknown"))[:80]
+    forwarded_ip = ""
+    if forwarded:
+        parts = [part.strip() for part in forwarded.split(",") if part.strip()]
+        if parts:
+            idx = max(0, len(parts) - max(1, TRUSTED_PROXY_HOPS))
+            forwarded_ip = parts[idx]
+    return (cf_ip or forwarded_ip or (request.client.host if request.client else "unknown"))[:80]
 
 
 def _prune_rate_bucket(bucket: dict[str, deque[float]], now: float, window: int) -> None:
@@ -756,6 +900,19 @@ def _preview_rate_limited(key: str) -> bool:
         return False
 
 
+def _progress_rate_limited(key: str) -> bool:
+    now = time.time()
+    with state_lock:
+        _prune_rate_bucket(progress_rate_events, now, RATE_LIMIT_WINDOW)
+        q = progress_rate_events[key]
+        while q and now - q[0] > RATE_LIMIT_WINDOW:
+            q.popleft()
+        if len(q) >= PROGRESS_RATE_COUNT:
+            return True
+        q.append(now)
+        return False
+
+
 def _cleanup_expired() -> None:
     now = time.time()
     expired_dirs: list[Path] = []
@@ -769,12 +926,56 @@ def _cleanup_expired() -> None:
     # A download may legitimately run near the one-hour media-duration cap.
     # Keep abandoned in-progress folders longer than that cap before pruning.
     cutoff = now - max(FILE_TTL_SECONDS * 2, MAX_DURATION_SECONDS + 3600)
-    for folder in TEMP_ROOT.iterdir():
+    try:
+        entries = list(TEMP_ROOT.iterdir())
+    except OSError:
+        entries = []
+    for folder in entries:
         try:
             if folder.is_dir() and folder.stat().st_mtime < cutoff:
                 shutil.rmtree(folder, ignore_errors=True)
         except OSError:
             continue
+
+
+def _temp_root_usage_bytes() -> int:
+    total = 0
+    try:
+        for item in TEMP_ROOT.rglob("*"):
+            try:
+                if item.is_file() and not item.is_symlink():
+                    total += item.stat().st_size
+            except OSError:
+                continue
+    except OSError:
+        return total
+    return total
+
+
+def _enforce_temp_disk_quota(reserve_bytes: int = 0) -> None:
+    """Keep TEMP_ROOT within MAX_TEMP_TOTAL_BYTES by evicting oldest active_files (LRU)."""
+    _cleanup_expired()
+    limit = max(1, MAX_TEMP_TOTAL_BYTES)
+    usage = _temp_root_usage_bytes()
+    while usage + max(0, reserve_bytes) > limit:
+        evicted_dir: Path | None = None
+        evicted_bytes = 0
+        with state_lock:
+            if not active_files:
+                break
+            oldest_token = min(active_files.items(), key=lambda item: item[1][2])[0]
+            path, _, _ = active_files.pop(oldest_token)
+            evicted_dir = path.parent
+        if evicted_dir is None:
+            break
+        try:
+            for item in evicted_dir.rglob("*"):
+                if item.is_file() and not item.is_symlink():
+                    evicted_bytes += item.stat().st_size
+        except OSError:
+            pass
+        shutil.rmtree(evicted_dir, ignore_errors=True)
+        usage = max(0, usage - evicted_bytes) if evicted_bytes > 0 else _temp_root_usage_bytes()
 
 
 _BLOCKED_WEB_SUFFIXES = (
@@ -856,6 +1057,41 @@ class _SafeWebRedirectHandler(urllib.request.HTTPRedirectHandler):
         resolved = urljoin(req.full_url, newurl)
         _assert_public_host_dns(resolved)
         return super().redirect_request(req, fp, code, msg, headers, resolved)
+
+
+def _resolve_safe_web_url(url: str) -> str:
+    """Validate DNS and any HTTP redirect hops with _SafeWebRedirectHandler before yt-dlp."""
+    _assert_public_host_dns(url)
+    opener = urllib.request.build_opener(_SafeWebRedirectHandler())
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36"}
+    for method, extra_headers in (("HEAD", headers), ("GET", {**headers, "Range": "bytes=0-0"})):
+        req = urllib.request.Request(url, headers=extra_headers, method=method)
+        try:
+            with opener.open(req, timeout=8) as resp:
+                final_url = resp.geturl() or url
+                _assert_public_host_dns(final_url)
+                return final_url
+        except ValueError:
+            raise
+        except urllib.error.HTTPError as exc:
+            try:
+                final_url = exc.geturl() or url
+            finally:
+                try:
+                    exc.close()
+                except Exception:
+                    pass
+            _assert_public_host_dns(final_url)
+            if method == "HEAD" and exc.code in {405, 501}:
+                continue
+            return final_url
+        except urllib.error.URLError as exc:
+            if isinstance(exc.reason, ValueError):
+                raise exc.reason
+            return url
+        except Exception:
+            return url
+    return url
 
 
 def _normalise_and_validate(raw_url: str) -> tuple[str, str]:
@@ -1047,14 +1283,17 @@ def _bgutil_provider_status() -> dict:
 
 
 _YOUTUBE_COOKIE_USERS: set[int] = set()
+_YOUTUBE_COOKIE_HASH: str | None = None
+_YOUTUBE_COOKIE_PATH_WRITTEN: Path | None = None
 
 
 def _youtube_cookies_file() -> str | None:
     """Materialize optional Netscape cookies supplied through a secret env var.
 
     The cookie value is never returned by health endpoints or written to logs.
-    It is written only to ephemeral /tmp with owner-only permissions.
+    It is written atomically via temp file + os.replace with owner-only permissions.
     """
+    global _YOUTUBE_COOKIE_HASH, _YOUTUBE_COOKIE_PATH_WRITTEN
     encoded = "".join(os.getenv("YOUTUBE_COOKIES_B64", "").split())
     if not encoded:
         return None
@@ -1071,17 +1310,33 @@ def _youtube_cookies_file() -> str | None:
         lines = [line for line in content.splitlines() if line and (not line.startswith("#") or line.startswith("#HttpOnly_"))]
         if not any(len(line.split("\t")) >= 7 for line in lines):
             raise RuntimeError("File cookies YouTube bukan format Netscape yang valid.")
-        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
-        fd = os.open(str(YOUTUBE_COOKIE_PATH), flags, 0o600)
-        try:
-            os.fchmod(fd, 0o600)
-            with os.fdopen(fd, "wb", closefd=False) as handle:
-                handle.write(raw)
-                handle.flush()
-        finally:
-            os.close(fd)
+        content_hash = hashlib.sha256(raw).hexdigest()
+        target_path = Path(YOUTUBE_COOKIE_PATH)
+        if not (
+            _YOUTUBE_COOKIE_HASH == content_hash
+            and _YOUTUBE_COOKIE_PATH_WRITTEN == target_path
+            and target_path.is_file()
+        ):
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(prefix=".yt-cookies-", suffix=".tmp", dir=str(target_path.parent))
+            try:
+                os.fchmod(fd, 0o600)
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(raw)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(tmp_name, str(target_path))
+                os.chmod(str(target_path), 0o600)
+            except Exception:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise
+            _YOUTUBE_COOKIE_HASH = content_hash
+            _YOUTUBE_COOKIE_PATH_WRITTEN = target_path
         _YOUTUBE_COOKIE_USERS.add(threading.get_ident())
-        return str(YOUTUBE_COOKIE_PATH)
+        return str(target_path)
 
 
 def _youtube_cookie_configured() -> bool:
@@ -1090,12 +1345,15 @@ def _youtube_cookie_configured() -> bool:
 
 def _cleanup_youtube_cookie_file() -> None:
     """Remove the ephemeral materialized cookie jar after the last active YouTube job finishes."""
+    global _YOUTUBE_COOKIE_HASH, _YOUTUBE_COOKIE_PATH_WRITTEN
     with YOUTUBE_COOKIE_LOCK:
         _YOUTUBE_COOKIE_USERS.discard(threading.get_ident())
         if _YOUTUBE_COOKIE_USERS:
             return
+        _YOUTUBE_COOKIE_HASH = None
+        _YOUTUBE_COOKIE_PATH_WRITTEN = None
         try:
-            YOUTUBE_COOKIE_PATH.unlink(missing_ok=True)
+            Path(YOUTUBE_COOKIE_PATH).unlink(missing_ok=True)
         except OSError:
             pass
 
@@ -1828,14 +2086,22 @@ def _refresh_youtube_provider_diagnostics(provider: dict) -> None:
 def _youtube_client_candidates(
     provider_ready: bool, preferred: str | None = None, wpc_ready: bool = False
 ) -> list[str]:
-    candidates = list(YOUTUBE_CLIENT_FALLBACKS)
-    if not (provider_ready or wpc_ready) and "mweb" in candidates:
-        # Without a PO Token provider mweb is pointless; try the anonymous
-        # default (tv_samsung) before web_safari.
-        candidates = [item for item in candidates if item != "mweb"]
-        if "tv_samsung" in candidates and "web_safari" in candidates:
-            candidates.remove("tv_samsung")
-            candidates.insert(candidates.index("web_safari"), "tv_samsung")
+    if _youtube_cookie_configured():
+        # Cookie-authenticated sessions work best with web/web_safari/tv clients;
+        # keep them ahead of tv_samsung (which is primarily an anonymous client).
+        candidates = ["web", "web_safari", "tv"]
+        if provider_ready or wpc_ready:
+            candidates.append("mweb")
+        candidates.append("tv_samsung")
+    else:
+        candidates = list(YOUTUBE_CLIENT_FALLBACKS)
+        if not (provider_ready or wpc_ready) and "mweb" in candidates:
+            # Without a PO Token provider mweb is pointless; try the anonymous
+            # default (tv_samsung) before web_safari.
+            candidates = [item for item in candidates if item != "mweb"]
+            if "tv_samsung" in candidates and "web_safari" in candidates:
+                candidates.remove("tv_samsung")
+                candidates.insert(candidates.index("web_safari"), "tv_samsung")
     for extra in _youtube_extra_clients():
         if extra not in candidates:
             candidates.append(extra)
@@ -1927,6 +2193,7 @@ def _yt_common_options(platform: str | None = None, youtube_client: str | None =
         "socket_timeout": 25,
         "cachedir": False,
         "playlist_items": "1",
+        "enable_file_urls": False,
     }
     deno_path = shutil.which("deno")
     if deno_path:
@@ -2033,7 +2300,7 @@ def _extract_info_impl(url: str) -> dict:
     platform = _normalise_and_validate(url)[1]
     if platform != "youtube":
         if platform == "web":
-            _assert_public_host_dns(url)
+            url = _resolve_safe_web_url(url)
         options = _yt_common_options(platform)
         options.update({"skip_download": True, "extract_flat": False})
         with YoutubeDL(options) as ydl:
@@ -2076,10 +2343,8 @@ def _extract_info_impl(url: str) -> dict:
                     _update_youtube_diagnostics(hlsFormatsObserved=bool(has_hls), lastStrategy=client)
                     if not has_hls:
                         raise RuntimeError("web_safari tidak mengembalikan format HLS m3u8.")
-                elif not _youtube_info_has_downloadable_formats(
-                    candidate, exclude_hls=(client == "web_safari")
-                ):
-                    raise RuntimeError(f"YouTube client {client} tidak mengembalikan format non-HLS yang dapat diunduh.")
+                elif not _youtube_info_has_downloadable_formats(candidate):
+                    raise RuntimeError(f"YouTube client {client} tidak mengembalikan format yang dapat diunduh.")
                 info = candidate
                 selected_client = client
                 _record_youtube_attempt(client, "success")
@@ -2865,14 +3130,126 @@ def _is_meta_page_url(value: str, platform: str) -> bool:
         return False
 
 
+class _CappedHttpResponse:
+    """Lightweight response container holding at most max_bytes read from an HTTP stream."""
+
+    def __init__(self, status_code: int, headers, url: str, body: bytes, json_override=None):
+        self.status_code = int(status_code)
+        self.headers = headers or {}
+        self.url = str(url or "")
+        self.content = body
+        self._text: str | None = None
+        self._json_override = json_override
+
+    @property
+    def text(self) -> str:
+        if self._text is None:
+            self._text = self.content.decode("utf-8", errors="replace")
+        return self._text
+
+    def json(self):
+        if not self.content and callable(self._json_override):
+            return self._json_override()
+        return json.loads(self.text)
+
+
+def _read_capped_chunks(iterator, max_bytes: int = MAX_PUBLIC_HTML_BYTES) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    for chunk in iterator:
+        if not chunk:
+            continue
+        if isinstance(chunk, str):
+            chunk = chunk.encode("utf-8", errors="replace")
+        remaining = max_bytes - total
+        if remaining <= 0:
+            break
+        if len(chunk) > remaining:
+            chunks.append(chunk[:remaining])
+            total += remaining
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+    return b"".join(chunks)
+
+
+def _capped_curl_get(session, url: str, *, headers: dict | None = None, timeout: int = 14, params: dict | None = None, max_bytes: int = MAX_PUBLIC_HTML_BYTES) -> _CappedHttpResponse:
+    kwargs = {"headers": headers, "timeout": timeout, "allow_redirects": False}
+    if params is not None:
+        kwargs["params"] = params
+    try:
+        resp = session.get(url, stream=True, **kwargs)
+    except TypeError:
+        resp = session.get(url, **kwargs)
+    try:
+        status = int(resp.status_code)
+        resp_headers = getattr(resp, "headers", None) or {}
+        final_url = str(getattr(resp, "url", url) or url)
+        if status in (301, 302, 303, 307, 308):
+            return _CappedHttpResponse(status, resp_headers, final_url, b"")
+        json_override = None
+        if hasattr(resp, "iter_content"):
+            try:
+                body = _read_capped_chunks(resp.iter_content(chunk_size=65536), max_bytes)
+            except TypeError:
+                body = _read_capped_chunks(resp.iter_content(), max_bytes)
+        else:
+            raw = getattr(resp, "content", None)
+            if isinstance(raw, (bytes, bytearray)):
+                body = bytes(raw[:max_bytes])
+            else:
+                body = str(getattr(resp, "text", "") or "").encode("utf-8", errors="replace")[:max_bytes]
+            if not body and hasattr(resp, "json"):
+                json_override = resp.json
+        return _CappedHttpResponse(status, resp_headers, final_url, body, json_override=json_override)
+    finally:
+        try:
+            resp.close()
+        except Exception:
+            pass
+
+
+def _capped_httpx_get(client, url: str, *, headers: dict | None = None, params: dict | None = None, max_bytes: int = MAX_PUBLIC_HTML_BYTES) -> _CappedHttpResponse:
+    if hasattr(client, "stream"):
+        kwargs = {}
+        if headers is not None:
+            kwargs["headers"] = headers
+        if params is not None:
+            kwargs["params"] = params
+        with client.stream("GET", url, **kwargs) as resp:
+            status = int(resp.status_code)
+            resp_headers = getattr(resp, "headers", None) or {}
+            final_url = str(getattr(resp, "url", url) or url)
+            if status in (301, 302, 303, 307, 308):
+                return _CappedHttpResponse(status, resp_headers, final_url, b"")
+            body = _read_capped_chunks(resp.iter_bytes(65536), max_bytes)
+            return _CappedHttpResponse(status, resp_headers, final_url, body)
+    kwargs = {}
+    if headers is not None:
+        kwargs["headers"] = headers
+    if params is not None:
+        kwargs["params"] = params
+    resp = client.get(url, **kwargs) if kwargs else client.get(url)
+    status = int(resp.status_code)
+    resp_headers = getattr(resp, "headers", None) or {}
+    final_url = str(getattr(resp, "url", url) or url)
+    raw = getattr(resp, "content", None)
+    if isinstance(raw, (bytes, bytearray)):
+        body = bytes(raw[:max_bytes])
+    else:
+        body = str(getattr(resp, "text", "") or "").encode("utf-8", errors="replace")[:max_bytes]
+    json_override = resp.json if (not body and hasattr(resp, "json")) else None
+    return _CappedHttpResponse(status, resp_headers, final_url, body, json_override=json_override)
+
+
 def _curl_meta_page_get(session, url: str, *, headers: dict, timeout: int, platform: str, params: dict | None = None):
-    """Fetch an Instagram/Facebook page while restricting redirects to that platform."""
+    """Fetch an Instagram/Facebook page while restricting redirects and capping HTML at 3 MB."""
     current = url
     current_params = params
     for _ in range(5):
         if not _is_meta_page_url(current, platform):
             raise RuntimeError("Pengalihan halaman Meta ke host di luar platform ditolak.")
-        response = session.get(current, headers=headers, timeout=timeout, params=current_params, allow_redirects=False)
+        response = _capped_curl_get(session, current, headers=headers, timeout=timeout, params=current_params, max_bytes=MAX_PUBLIC_HTML_BYTES)
         current_params = None
         if response.status_code in (301, 302, 303, 307, 308):
             location = getattr(response, "headers", {}).get("location")
@@ -4379,14 +4756,15 @@ def _pinterest_public_pin_metadata(url: str) -> tuple[str, dict | None, str]:
     try:
         if HAS_CURL_CFFI and curl_requests is not None:
             session = curl_requests.Session(impersonate="chrome")
-            request = lambda target, params=None, referer=None: session.get(
-                target, params=params, headers={**headers, **({"Referer": referer} if referer else {})},
-                timeout=12, allow_redirects=False,
+            request = lambda target, params=None, referer=None: _capped_curl_get(
+                session, target, params=params, headers={**headers, **({"Referer": referer} if referer else {})},
+                timeout=12, max_bytes=MAX_PUBLIC_HTML_BYTES,
             )
         else:
             client = httpx.Client(timeout=httpx.Timeout(12.0, connect=7.0), follow_redirects=False, headers=headers)
-            request = lambda target, params=None, referer=None: client.get(
-                target, params=params, headers=({"Referer": referer} if referer else None),
+            request = lambda target, params=None, referer=None: _capped_httpx_get(
+                client, target, params=params, headers=({"Referer": referer} if referer else None),
+                max_bytes=MAX_PUBLIC_HTML_BYTES,
             )
 
         current = url
@@ -4660,10 +5038,10 @@ def _reddit_public_page(url: str) -> tuple[str, str]:
     try:
         if HAS_CURL_CFFI and curl_requests is not None:
             session = curl_requests.Session(impersonate="chrome")
-            request = lambda target: session.get(target, headers=headers, timeout=18, allow_redirects=False)
+            request = lambda target: _capped_curl_get(session, target, headers=headers, timeout=18, max_bytes=MAX_PUBLIC_HTML_BYTES)
         else:
             client = httpx.Client(timeout=httpx.Timeout(18.0, connect=8.0), follow_redirects=False, headers=headers)
-            request = lambda target: client.get(target)
+            request = lambda target: _capped_httpx_get(client, target, max_bytes=MAX_PUBLIC_HTML_BYTES)
         for _ in range(6):
             parsed = urlparse(current)
             host = (parsed.hostname or "").lower().rstrip(".")
@@ -4691,7 +5069,7 @@ def _reddit_public_page(url: str) -> tuple[str, str]:
                 _set_reddit_public_diagnostics(lastOutcome=outcome, lastHttpStatus=status, lastStage="page_fetch", lastContentType=content_type,
                                                lastBlockType="http_403" if status == 403 else "http_429" if status == 429 else None)
                 break
-            page_html = str(response.text or "")[:4 * 1024 * 1024]
+            page_html = str(response.text or "")[:MAX_PUBLIC_HTML_BYTES]
             lowered = page_html[:200000].lower()
             block_type = None
             if "captcha" in lowered or "verify you are human" in lowered:
@@ -4912,7 +5290,7 @@ def _reddit_public_json_fallback(url: str) -> list[dict]:
                    "Accept": "application/json,text/plain,*/*", "Referer": final_url}
         if HAS_CURL_CFFI and curl_requests is not None:
             with curl_requests.Session(impersonate="chrome") as session:
-                response = session.get(json_url, headers=headers, timeout=12, allow_redirects=False)
+                response = _capped_curl_get(session, json_url, headers=headers, timeout=12, max_bytes=MAX_PUBLIC_HTML_BYTES)
                 status = int(response.status_code)
                 content_type = response.headers.get("content-type") or ""
                 if status != 200:
@@ -4923,7 +5301,7 @@ def _reddit_public_json_fallback(url: str) -> list[dict]:
                 payload = response.json()
         else:
             with httpx.Client(timeout=httpx.Timeout(12.0, connect=8.0), headers=headers, follow_redirects=False) as client:
-                response = client.get(json_url)
+                response = _capped_httpx_get(client, json_url, max_bytes=MAX_PUBLIC_HTML_BYTES)
                 status = int(response.status_code)
                 content_type = response.headers.get("content-type") or ""
                 if status != 200:
@@ -4961,6 +5339,7 @@ def _reddit_public_json_fallback(url: str) -> list[dict]:
 
 
 def _reddit_public_media_items(url: str) -> list[dict]:
+    _reset_reddit_request_diagnostics()
     _set_reddit_public_diagnostics(lastOutcome="running", lastHttpStatus=None, lastStage="start", lastContentType=None, lastBlockType=None)
     try:
         final_url, page_html = _reddit_public_page(url)
@@ -4971,7 +5350,7 @@ def _reddit_public_media_items(url: str) -> list[dict]:
         items = _reddit_public_json_fallback(final_url or url)
         if items:
             return items
-        if REDDIT_PUBLIC_DIAGNOSTICS.get("lastOutcome") in {"page_received", "no_media"}:
+        if _get_reddit_request_diagnostics().get("lastOutcome") in {"page_received", "no_media"}:
             _set_reddit_public_diagnostics(lastOutcome="no_media", lastStage="html_parse")
         return []
     except Exception:
@@ -5318,6 +5697,8 @@ def _set_download_progress(url: str, mode: str, stage: str, percent: float | Non
         elif stage != "downloading":
             entry.pop("percent", None)
         entry["updatedAt"] = now
+        while len(DOWNLOAD_PROGRESS) > DOWNLOAD_PROGRESS_MAX_ENTRIES:
+            DOWNLOAD_PROGRESS.pop(next(iter(DOWNLOAD_PROGRESS)), None)
 
 
 def _download_progress_hooks(url: str, mode: str) -> dict:
@@ -5404,8 +5785,9 @@ def _download_media_impl(url: str, mode: str, quality: str, reuse_info: dict | N
         fmt = _download_format_selector(platform, "video", quality)
         postprocessors = []
 
+    _enforce_temp_disk_quota()
     if platform == "web":
-        _assert_public_host_dns(url)
+        url = _resolve_safe_web_url(url)
 
     def duration_filter(info: dict, *, incomplete: bool) -> str | None:
         if platform == "web" and (info.get("is_live") or info.get("live_status") == "is_live"):
@@ -5598,11 +5980,67 @@ def _download_media(url: str, mode: str, quality: str, output_format: str = "ori
 
 
 def _store_file(path: Path, filename: str) -> str:
+    _enforce_temp_disk_quota()
     token = secrets.token_urlsafe(24)
     expiry = time.time() + FILE_TTL_SECONDS
     with state_lock:
         active_files[token] = (path, filename, expiry)
     return token
+
+
+def _truncate_message(message: str, limit: int = 350) -> str:
+    text = " ".join(str(message or "").split()).strip()
+    if len(text) <= limit:
+        return text
+    if limit <= 1:
+        return text[:limit]
+    cut = text[: limit - 1]
+    last_space = cut.rfind(" ")
+    if last_space >= int((limit - 1) * 0.6):
+        cut = cut[:last_space]
+    return cut.rstrip(" ,;:-") + "…"
+
+
+def _sanitize_log_text(text: str) -> str:
+    cleaned = str(text or "")
+    cleaned = re.sub(r"https?://[^\s\"'<>]+", "[url]", cleaned)
+    cleaned = re.sub(r"/tmp/[^\s\"'<>]+", "[tmp-path]", cleaned)
+    cleaned = " ".join(cleaned.split())
+    return cleaned[:260]
+
+
+def _log_sanitized_error(context_label: str, exc: BaseException) -> None:
+    try:
+        logging.getLogger("uvicorn.error").warning(
+            "[Petik %s] %s: %s",
+            context_label,
+            type(exc).__name__,
+            _sanitize_log_text(str(exc)),
+        )
+    except Exception:
+        pass
+
+
+_RAW_INTERNAL_ERROR_MARKERS = (
+    "/tmp/", "/app/", "/usr/", "/var/", "/home/", "petik-media", "traceback",
+    "error:", "warning:", "yt-dlp", "yt_dlp", "ffmpeg", "ffprobe", "gallery-dl",
+    "curl:", "urllib", "httpx", "ssl:", "errno", "http error", "unable to ",
+    "failed to ", "cannot ", "could not ", "no such file", "permission denied",
+    "connection reset", "name or service not known", "certificate verify",
+    "returned non-zero exit status", "broken pipe", "read timed out", "eof occurred",
+)
+
+
+def _is_safe_indonesian_user_message(text: str) -> bool:
+    cleaned = " ".join(str(text or "").split()).strip()
+    if not cleaned or len(cleaned) > 350:
+        return False
+    lowered = cleaned.lower()
+    if any(marker in lowered for marker in _RAW_INTERNAL_ERROR_MARKERS):
+        return False
+    if re.search(r"https?://|\b[a-z]:\\", lowered):
+        return False
+    return True
 
 
 def _error(
@@ -5613,7 +6051,7 @@ def _error(
     headers: dict[str, str] | None = None,
     reason: str | None = None,
 ):
-    context = {"message": message[:350]}
+    context = {"message": _truncate_message(message, 350)}
     if reason:
         context["reason"] = reason
     if service:
@@ -5625,16 +6063,41 @@ def _error(
     )
 
 
+@app.exception_handler(RequestValidationError)
+async def _handle_validation_error(_request: Request, _exc: RequestValidationError):
+    return _error(
+        "error.api.request.invalid",
+        "Format permintaan tidak valid. Periksa parameter yang dikirim lalu coba lagi.",
+        422,
+        headers={"Cross-Origin-Resource-Policy": "cross-origin"},
+    )
+
+
+@app.exception_handler(Exception)
+async def _handle_unhandled_exception(_request: Request, exc: Exception):
+    _log_sanitized_error("unhandled", exc)
+    return _error(
+        "error.api.internal",
+        "Terjadi kesalahan internal pada server. Silakan coba lagi beberapa saat.",
+        500,
+        headers={"Cross-Origin-Resource-Policy": "cross-origin"},
+    )
+
+
 def _extract_error(exc: Exception, platform: str):
+    _log_sanitized_error(platform or "extract", exc)
     original = str(exc)[:500] or "Media tidak tersedia."
     lowered = original.lower()
     code = "error.api.content.video.unavailable"
     if platform == "reddit":
-        if "http error 429" in lowered or "rate limit" in lowered or REDDIT_PUBLIC_DIAGNOSTICS.get("lastOutcome") == "rate_limited":
+        reddit_diag = getattr(exc, "_reddit_diagnostics", None)
+        if not isinstance(reddit_diag, dict):
+            reddit_diag = _get_reddit_request_diagnostics()
+        if "http error 429" in lowered or "rate limit" in lowered or reddit_diag.get("lastOutcome") == "rate_limited":
             return _error("error.api.reddit.rate_limit", "Reddit membatasi permintaan dari server Petik (HTTP 429). Petik menghentikan percobaan ulang otomatis; coba lagi setelah beberapa saat.", 429, platform, {"Retry-After": "60"})
-        if "captcha" in lowered or "challenge" in lowered or REDDIT_PUBLIC_DIAGNOSTICS.get("lastBlockType") in {"captcha", "javascript_challenge", "anti_bot_block"}:
+        if "captcha" in lowered or "challenge" in lowered or reddit_diag.get("lastBlockType") in {"captcha", "javascript_challenge", "anti_bot_block"}:
             return _error("error.api.reddit.challenge", "Reddit menampilkan pemeriksaan anti-bot atau JavaScript challenge kepada server Petik. Tautan masih dapat dibuka di browser, tetapi media belum bisa diambil secara anonim dari server.", 502, platform)
-        if "account authentication is required" in lowered or "login required" in lowered or "403" in lowered or REDDIT_PUBLIC_DIAGNOSTICS.get("lastOutcome") == "blocked":
+        if "account authentication is required" in lowered or "login required" in lowered or "403" in lowered or reddit_diag.get("lastOutcome") == "blocked":
             return _error("error.api.reddit.public_access", "Reddit menolak akses publik dari alamat server Petik (HTTP 403 atau autentikasi diperlukan). Petik tidak meminta password atau cookie akun; postingan ini belum bisa diekstrak secara anonim dari server.", 502, platform)
     status_code = 502
     response_headers = None
@@ -5657,18 +6120,18 @@ def _extract_error(exc: Exception, platform: str):
         # 429 wins over any later bot-check text from the same extraction attempt.
         if any(term in lowered for term in ("http error 429", "http_429", "too many requests")):
             code = "error.api.rate.limit"
-            message = "YouTube mengembalikan HTTP 429 dan membatasi permintaan dari server Petik. Percobaan ulang otomatis dihentikan. Tunggu sampai cooldown selesai sebelum mencoba lagi."
             status_code = 429
             retry_after = max(1, _youtube_rate_control_snapshot().get("cooldownRemainingSeconds") or YOUTUBE_RATE_LIMIT_COOLDOWN_SECONDS)
+            message = f"YouTube membatasi permintaan sementara dari server (HTTP 429). Coba lagi dalam sekitar {retry_after} detik."
             response_headers = {"Retry-After": str(retry_after)}
         elif "sign in to confirm" in lowered or "confirm you're not a bot" in lowered or "confirm you’re not a bot" in lowered:
-            message = "YouTube menolak permintaan publik Petik dengan pemeriksaan anti-bot. Hal ini dapat berkaitan dengan sesi atau reputasi IP server; penyebab pastinya belum dapat dipastikan dari pesan ini saja."
+            message = "YouTube menolak permintaan publik dengan pemeriksaan anti-bot. Coba lagi beberapa saat lagi."
         elif any(term in lowered for term in ("http error 500", "http error 502", "http error 503", "http error 504")):
             message = "Server YouTube sedang mengalami gangguan atau gagal merespons. Coba lagi beberapa saat."
         elif any(term in lowered for term in ("n challenge", "challenge solving failed", "js challenge")):
-            message = "Penyelesai JavaScript challenge YouTube (Deno/yt-dlp-ejs) gagal. Ini bukan pemeriksaan anti-bot; periksa blok runtime di /health."
+            message = "Layanan sedang mengalami kendala teknis saat memproses halaman YouTube. Silakan coba lagi beberapa saat."
         elif "po token" in lowered or "bgutil" in lowered or "botguard" in lowered:
-            message = "Proses PO Token YouTube belum berhasil. Periksa diagnostik provider pada endpoint /health dan log Render untuk melihat apakah permintaan token benar-benar dijalankan."
+            message = "Verifikasi sesi YouTube belum berhasil diproses oleh server. Silakan coba lagi beberapa saat."
         elif any(term in lowered for term in ("login_required", "age_restricted", "private", "members only", "video unavailable", "this video is not available")):
             message = "Video YouTube ini kemungkinan privat, dibatasi usia/wilayah, khusus anggota, atau memerlukan login. Petik tidak menggunakan cookie atau login akun secara otomatis."
         else:
@@ -5690,9 +6153,11 @@ def _extract_error(exc: Exception, platform: str):
     elif "timed out" in lowered or "timeout" in lowered:
         message = "Platform terlalu lama merespons. Coba lagi beberapa saat."
     elif "gallery" in lowered and ("not installed" in lowered or "missing" in lowered):
-        message = "Mesin galeri belum tersedia pada server. Periksa status deployment API."
-    else:
+        message = "Fitur unduhan galeri sedang tidak tersedia untuk sementara waktu. Silakan coba lagi nanti."
+    elif _is_safe_indonesian_user_message(original):
         message = original
+    else:
+        message = "Media tidak dapat diproses saat ini. Pastikan tautan valid dan bersifat publik, lalu coba lagi beberapa saat."
     return _error(code, message, status_code, platform, response_headers)
 
 
@@ -5836,15 +6301,44 @@ def _restart_error(status_code: int, code: str, message: str, retry_after: int |
     return JSONResponse(body, status_code=status_code, headers=headers)
 
 
+def _admin_token_expected() -> str:
+    return (os.getenv("YOUTUBE_RESTART_TOKEN") or "").strip()
+
+
+def _has_valid_admin_token(request: Request | None) -> bool:
+    expected = _admin_token_expected()
+    if not expected or request is None:
+        return False
+    supplied = (
+        request.headers.get("x-petik-admin-token")
+        or request.headers.get("x-petik-restart-token")
+        or ""
+    ).strip()
+    return bool(supplied) and secrets.compare_digest(expected, supplied)
+
+
+def _require_admin_token(request: Request | None, disabled_message: str) -> JSONResponse | None:
+    expected = _admin_token_expected()
+    if not expected:
+        return _error(
+            "error.api.auth.disabled",
+            disabled_message,
+            503,
+            headers={"Cross-Origin-Resource-Policy": "cross-origin"},
+        )
+    if not _has_valid_admin_token(request):
+        return _error(
+            "error.api.auth.forbidden",
+            "Token administrasi wajib dan harus cocok.",
+            403,
+            headers={"Cross-Origin-Resource-Policy": "cross-origin"},
+        )
+    return None
+
+
 @app.post("/api/youtube/restart")
 def restart_youtube_service(request: Request):
-    """Restart instans ini. Aman dari penyalahgunaan publik:
-    - hanya dari origin yang diizinkan (CORS) bila header Origin ada;
-    - tanpa token: hanya bila YouTube memang baru gagal (bot-check/429) dan proses sudah hidup
-      minimal RESTART_MIN_UPTIME_SECONDS;
-    - dengan token (YOUTUBE_RESTART_TOKEN) boleh kapan saja, tetap dengan uptime minimal 60 dtk;
-    - ditolak bila ada unduhan/pemeriksaan yang sedang berjalan.
-    """
+    """Restart instans ini (fail-closed: wajib YOUTUBE_RESTART_TOKEN)."""
     global _restart_scheduled
     if SERVICE_ROLE == "social":
         return _restart_error(400, "restart.wrong_role", "Server ini khusus sosmed. Restart hanya tersedia di server YouTube.")
@@ -5853,18 +6347,20 @@ def restart_youtube_service(request: Request):
         return _restart_error(403, "restart.origin_denied", "Asal permintaan tidak diizinkan.")
     if _rate_limited(_client_key(request)):
         return _restart_error(429, "restart.rate_limited", "Terlalu banyak permintaan. Coba lagi nanti.", 60)
-    expected = (os.getenv("YOUTUBE_RESTART_TOKEN") or "").strip()
-    supplied = (request.headers.get("x-petik-restart-token") or "").strip()
-    token_ok = bool(expected) and bool(supplied) and secrets.compare_digest(expected, supplied)
-    if expected and not token_ok:
+    expected = _admin_token_expected()
+    if not expected:
+        return _restart_error(
+            503,
+            "restart.disabled",
+            "Endpoint restart dinonaktifkan karena token administrasi belum dikonfigurasi.",
+        )
+    if not _has_valid_admin_token(request):
         return _restart_error(403, "restart.bad_token", "Kode restart wajib dan harus cocok.")
     uptime = time.monotonic() - APP_STARTED_MONOTONIC
-    min_uptime = 60 if token_ok else RESTART_MIN_UPTIME_SECONDS
+    min_uptime = 60
     if uptime < min_uptime:
         wait = int(min_uptime - uptime) + 1
         return _restart_error(409, "restart.too_soon", f"Server baru saja menyala. Tunggu sekitar {wait} detik sebelum restart lagi.", wait)
-    if not token_ok and not _youtube_recent_block_state():
-        return _restart_error(409, "restart.not_needed", "Restart tidak diperlukan: tidak ada kegagalan bot-check/429 YouTube yang baru.")
     busy = (
         getattr(download_slots, "_value", MAX_CONCURRENT) < MAX_CONCURRENT
         or getattr(inspect_slots, "_value", INSPECT_MAX_CONCURRENT) < INSPECT_MAX_CONCURRENT
@@ -5881,21 +6377,12 @@ def restart_youtube_service(request: Request):
                         headers={"Cache-Control": "no-store"})
 
 
-@app.get("/health")
-def health():
-    pot_provider = _bgutil_provider_status()
-    wpc_status = _wpc_status()
-    _refresh_youtube_provider_diagnostics(pot_provider)
-    youtube_diagnostics = _youtube_diagnostics_snapshot()
-    provider_mode = os.getenv("YOUTUBE_POT_PROVIDER_MODE", "bgutil").strip().lower()
-    youtube_diagnostics["providerMode"] = provider_mode
-    youtube_diagnostics["rootCauseHint"] = _youtube_root_cause_hint(youtube_diagnostics)
-    wpc_ready = bool(wpc_status["runtimeEnabled"] and provider_mode == "wpc")
-    effective_provider = "wpc" if wpc_ready else "bgutil-http" if pot_provider["ready"] or pot_provider["enabled"] else "unavailable"
+def _public_health_payload() -> dict:
+    """Fast, lightweight, zero-probe public health payload safe for Render healthchecks."""
     return {
         "bootId": BOOT_ID,
         "uptimeSeconds": int(time.monotonic() - APP_STARTED_MONOTONIC),
-        "restartTokenConfigured": bool((os.getenv("YOUTUBE_RESTART_TOKEN") or "").strip()),
+        "restartTokenConfigured": bool(_admin_token_expected()),
         "success": True,
         "status": "healthy",
         "version": APP_VERSION,
@@ -5937,6 +6424,34 @@ def health():
             "audioBitrateKbps": ["best", 320, 256, 192, 128],
             "default": {"photoFormat": "original", "photoResolution": "max", "videoFormat": "original", "videoQuality": "max", "audioFormat": "original", "audioQuality": "best"},
         },
+        "galleryDlAvailable": bool(_gallery_command()),
+        "galleryPlatforms": sorted(GALLERY_PLATFORMS | {"threads"}),
+        "musicLinkMetadata": {"spotify": "official-oembed-no-direct-audio-download", "appleMusic": "public-catalog-metadata-optional-preview-no-drm-bypass"},
+        "mixedMediaAvailable": True,
+        "redditAnonymousAccessPolicy": "no login/cookie bypass; Reddit may restrict anonymous JSON and HTML access",
+        "tiktokVideoOnlyPreview": True,
+        "singleVideoAudioExtraction": True,
+        "carouselAudioMode": True,
+        "maxGalleryItems": MAX_GALLERY_ITEMS,
+        "maxGalleryFileMB": MAX_GALLERY_FILE_BYTES // (1024 * 1024),
+        "maxGalleryVideoMB": MAX_GALLERY_VIDEO_BYTES // (1024 * 1024),
+        "maxGalleryTotalMB": MAX_GALLERY_TOTAL_BYTES // (1024 * 1024),
+    }
+
+
+def _full_health_payload() -> dict:
+    """Detailed internal health diagnostics (admin-only)."""
+    pot_provider = _bgutil_provider_status()
+    wpc_status = _wpc_status()
+    _refresh_youtube_provider_diagnostics(pot_provider)
+    youtube_diagnostics = _youtube_diagnostics_snapshot()
+    provider_mode = os.getenv("YOUTUBE_POT_PROVIDER_MODE", "bgutil").strip().lower()
+    youtube_diagnostics["providerMode"] = provider_mode
+    youtube_diagnostics["rootCauseHint"] = _youtube_root_cause_hint(youtube_diagnostics)
+    wpc_ready = bool(wpc_status["runtimeEnabled"] and provider_mode == "wpc")
+    effective_provider = "wpc" if wpc_ready else "bgutil-http" if pot_provider["ready"] or pot_provider["enabled"] else "unavailable"
+    base = _public_health_payload()
+    base.update({
         "youtubePoTokenProvider": effective_provider,
         "youtubePoTokenProviderMode": provider_mode,
         "youtubePoTokenProviderEnabled": bool(wpc_ready or pot_provider["enabled"]),
@@ -5995,42 +6510,61 @@ def health():
         "youtubeDownloadFallbacks": _youtube_client_candidates(bool(pot_provider["ready"]), wpc_ready=wpc_ready),
         "youtubeDiagnostics": youtube_diagnostics,
         "ytdlpVersion": _ytdlp_version(),
-        "galleryDlAvailable": bool(_gallery_command()),
         "galleryDlVersion": _gallery_version(),
-        "galleryPlatforms": sorted(GALLERY_PLATFORMS | {"threads"}),
         "threadsMediaResolver": "public-page-json-exact-shortcode-final-redirect-mixed-carousel",
         "threadsPhotoResolver": "public-page-json",
-        "musicLinkMetadata": {"spotify": "official-oembed-no-direct-audio-download", "appleMusic": "public-catalog-metadata-optional-preview-no-drm-bypass"},
         "instagramMediaResolver": "gallery-dl+logged-out-graphql+page-json-photo-video",
         "instagramPhotoResolver": "gallery-dl+logged-out-graphql+page-json",
         "facebookPhotoResolver": "gallery-dl+og-image+post-scoped-json",
-        "mixedMediaAvailable": True,
         "socialPublicFallbackAvailable": HAS_CURL_CFFI,
         "instagramPublicFallbackAvailable": HAS_CURL_CFFI,
         "pinterestMediaResolver": "gallery-dl+yt-dlp+pin-resource+embedded-redux+pinimg-direct",
         "redditPublicMediaResolver": "gallery-dl+anonymous-page-html+old-reddit-html-best-effort+shreddit-player+post-json-best-effort+reddit-cdn",
-        "redditAnonymousAccessPolicy": "no login/cookie bypass; Reddit may restrict anonymous JSON and HTML access",
         "redditPublicDiagnostics": dict(REDDIT_PUBLIC_DIAGNOSTICS),
-        "tiktokVideoOnlyPreview": True,
-        "singleVideoAudioExtraction": True,
-        "carouselAudioMode": True,
-        "maxGalleryItems": MAX_GALLERY_ITEMS,
-        "maxGalleryFileMB": MAX_GALLERY_FILE_BYTES // (1024 * 1024),
-        "maxGalleryVideoMB": MAX_GALLERY_VIDEO_BYTES // (1024 * 1024),
-        "maxGalleryTotalMB": MAX_GALLERY_TOTAL_BYTES // (1024 * 1024),
         "javascriptRuntime": "deno" if shutil.which("deno") else "missing",
-    }
+        "tempDiskQuotaMB": MAX_TEMP_TOTAL_MB,
+    })
+    return base
 
+
+@app.get("/health")
+def health(request: Request = None, detail: int = 0):
+    if detail:
+        denied = _require_admin_token(
+            request,
+            "Diagnostik detail dinonaktifkan karena token administrasi belum dikonfigurasi.",
+        )
+        if denied:
+            return denied
+        return _full_health_payload()
+    return _public_health_payload()
+
+
+@app.get("/api/diagnostics/health")
+def diagnostics_health(request: Request):
+    denied = _require_admin_token(
+        request,
+        "Endpoint diagnostik detail dinonaktifkan karena token administrasi belum dikonfigurasi.",
+    )
+    if denied:
+        return denied
+    return _full_health_payload()
 
 
 def _is_direct_preview_stream_url(url: str, platform: str) -> bool:
-    """True for direct media files or Cobalt /tunnel URLs passed to /api/preview
+    """True for direct media files or Cobalt /tunnel URLs on public hosts passed to /api/preview
     so Safari under COEP: require-corp receives Cross-Origin-Resource-Policy: cross-origin."""
     if platform != "web":
+        return False
+    if not _safe_preview_url(url):
         return False
     try:
         parsed = urlparse(url)
     except ValueError:
+        return False
+    host = (parsed.hostname or "").lower().rstrip(".")
+    allowed_env = [h.strip().lower() for h in (os.getenv("PREVIEW_DIRECT_ALLOWED_HOSTS") or "").split(",") if h.strip()]
+    if allowed_env and not any(host == a or host.endswith("." + a) for a in allowed_env):
         return False
     path = (parsed.path or "").lower()
     if path.endswith((".mp4", ".m4v", ".mov", ".webm")):
@@ -6068,6 +6602,8 @@ def _preview_source(url: str) -> tuple[str, dict]:
         for key, value in list(preview_cache.items()):
             if value[2] <= now:
                 preview_cache.pop(key, None)
+        while len(preview_cache) > PREVIEW_CACHE_MAX_ENTRIES:
+            preview_cache.pop(next(iter(preview_cache)), None)
     return media_url, headers
 
 
@@ -6081,6 +6617,7 @@ def preview_media(request: Request, url: str):
     upstream = None
     slot_released = False
     slot_lock = threading.Lock()
+    source_url: str | None = None
 
     def release_slot() -> None:
         nonlocal slot_released
@@ -6117,7 +6654,18 @@ def preview_media(request: Request, url: str):
                 upstream = opener.open(req, timeout=30)
             except urllib.error.HTTPError as exc:
                 upstream = exc
-        status = getattr(upstream, "status", 200)
+        status = int(getattr(upstream, "status", getattr(upstream, "code", 200)) or 200)
+        if status >= 400:
+            with state_lock:
+                preview_cache.pop(source_url, None)
+            release_slot()
+            return _error(
+                "error.api.preview.upstream",
+                "Pratinjau tidak dapat dimuat dari sumber media. Muat ulang tautan lalu coba lagi.",
+                502,
+                _platform,
+                headers={"Cross-Origin-Resource-Policy": "cross-origin"},
+            )
         raw_ct = (upstream.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
         if _is_direct_preview_stream_url(source_url, _platform) and (
             raw_ct.startswith("text/") or raw_ct in ("application/json", "application/javascript", "application/xhtml+xml")
@@ -6147,11 +6695,19 @@ def preview_media(request: Request, url: str):
             if value:
                 response_headers[key] = value
         def stream():
+            sent_bytes = 0
+            started_at = time.monotonic()
             try:
                 while True:
+                    if sent_bytes >= PREVIEW_MAX_STREAM_BYTES or (time.monotonic() - started_at) >= PREVIEW_MAX_STREAM_SECONDS:
+                        break
                     chunk = upstream.read(256 * 1024)
                     if not chunk:
                         break
+                    remaining = PREVIEW_MAX_STREAM_BYTES - sent_bytes
+                    if len(chunk) > remaining:
+                        chunk = chunk[:remaining]
+                    sent_bytes += len(chunk)
                     yield chunk
             finally:
                 release_slot()
@@ -6165,17 +6721,30 @@ def preview_media(request: Request, url: str):
             return StreamingResponse(stream(), status_code=status, headers=response_headers, media_type=None, background=bg_task)
         return StreamingResponse(stream(), status_code=status, headers=response_headers, media_type=None)
     except Exception as exc:
+        if source_url:
+            with state_lock:
+                preview_cache.pop(source_url, None)
         release_slot()
-        return JSONResponse(
-            {"success": False, "error": str(exc)[:300]},
-            status_code=502,
+        _log_sanitized_error("preview", exc)
+        safe_msg = str(exc) if _is_safe_indonesian_user_message(str(exc)) else "Pratinjau media tidak tersedia saat ini. Coba lagi beberapa saat."
+        return _error(
+            "error.api.preview.unavailable",
+            safe_msg,
+            502,
             headers={"Cross-Origin-Resource-Policy": "cross-origin"},
         )
 
 @app.get("/api/diagnostics/youtube-network")
 def youtube_network_diagnostics(request: Request):
-    """On-demand, fixed-destination reachability probe; no IP or response body is exposed."""
+    """On-demand, read-only reachability probe; never mutates global YouTube cooldown."""
     global youtube_network_probe_last_monotonic
+    if _admin_token_expected() and not _has_valid_admin_token(request):
+        return _error(
+            "error.api.auth.forbidden",
+            "Endpoint diagnostik jaringan memerlukan token administrasi yang valid.",
+            403,
+            headers={"Cross-Origin-Resource-Policy": "cross-origin"},
+        )
     if _rate_limited(_client_key(request)):
         return _error("error.api.rate.limit", "Terlalu banyak permintaan diagnostik.", 429)
     now = time.monotonic()
@@ -6200,7 +6769,7 @@ def youtube_network_diagnostics(request: Request):
         try:
             req = urllib.request.Request(
                 target,
-                headers={"User-Agent": "Mozilla/5.0 Petik-Network-Diagnostic/1.25.0", "Accept": "*/*"},
+                headers={"User-Agent": "Mozilla/5.0 Petik-Network-Diagnostic/1.32.0", "Accept": "*/*"},
                 method="GET",
             )
             with urllib.request.urlopen(req, timeout=8) as response:
@@ -6225,9 +6794,6 @@ def youtube_network_diagnostics(request: Request):
         if outcome == "rate_limited":
             break
     rate_limited = any(item["outcome"] == "rate_limited" for item in checks)
-    if rate_limited:
-        limited_endpoint = next((item["endpoint"] for item in checks if item["outcome"] == "rate_limited"), "youtube_network")
-        _activate_youtube_cooldown("network_probe", limited_endpoint)
     reachable = all(item["outcome"] != "network_error" for item in checks)
     return JSONResponse({
         "success": reachable and not rate_limited,
@@ -6242,6 +6808,7 @@ def inspect_media(payload: dict, request: Request):
     limited = _acquire(request, slots=inspect_slots, busy_message="Server sedang memeriksa tautan lain. Coba lagi sebentar.")
     if limited:
         return limited
+    _reset_reddit_request_diagnostics()
     try:
         normalised, error = _normalise_request(payload)
         if error:
@@ -6260,6 +6827,8 @@ def download_gallery(payload: dict, request: Request):
     limited = _acquire(request)
     if limited:
         return limited
+    _reset_reddit_request_diagnostics()
+    _enforce_temp_disk_quota()
     job_dir: Path | None = None
     failures: list[dict] = []
     try:
@@ -6403,6 +6972,7 @@ def download_media(payload: dict, request: Request):
     limited = _acquire(request)
     if limited:
         return limited
+    _reset_reddit_request_diagnostics()
     try:
         normalised, error = _normalise_request(payload)
         if error:
@@ -6426,11 +6996,19 @@ def cobalt_compatible_extract(payload: dict, request: Request):
     limited = _acquire(request)
     if limited:
         return limited
+    _reset_reddit_request_diagnostics()
     try:
         normalised, error = _normalise_request(payload)
         if error:
             return error
         url, platform = normalised
+        if platform in MUSIC_LINK_PLATFORMS:
+            return _error(
+                "error.api.music.metadata_only",
+                "Petik hanya menampilkan metadata dan pratinjau resmi untuk tautan katalog ini; file penuh tidak tersedia untuk diunduh.",
+                400,
+                platform,
+            )
         mode = "audio" if payload.get("downloadMode") == "audio" or platform == "soundcloud" else "video"
         quality = str(payload.get("videoQuality") or "max")
         output_format = str(payload.get("format") or "original")
@@ -6441,8 +7019,15 @@ def cobalt_compatible_extract(payload: dict, request: Request):
 
 
 @app.get("/api/progress")
-def download_progress(url: str, mode: str = "video"):
+def download_progress(request: Request, url: str, mode: str = "video"):
     """Coarse stage of an in-flight download for this URL (polled by the web app)."""
+    if _progress_rate_limited(_client_key(request)):
+        return _error(
+            "error.api.rate.limit",
+            "Terlalu banyak permintaan status progres. Coba lagi sebentar.",
+            429,
+            headers={"Retry-After": "10"},
+        )
     mode = "audio" if mode == "audio" else "video"
     try:
         normalised = _normalise_and_validate(url)[0]

@@ -19,11 +19,11 @@ services:
       - key: ALLOWED_ORIGINS
         value: "https://taupikh1.github.io,https://taupik15.github.io"
       - key: YOUTUBE_MAX_FILE_MB
-        value: "512"
+        value: "200"
       - key: YOUTUBE_MAX_DURATION_SECONDS
         value: "7200"
       - key: YOUTUBE_MAX_CONCURRENT_DOWNLOADS
-        value: "2"
+        value: "1"
       - key: YOUTUBE_TRANSCODE_TIMEOUT_SECONDS
         value: "900"
       - key: SOCIAL_MAX_FILE_MB
@@ -31,17 +31,23 @@ services:
       - key: SOCIAL_MAX_DURATION_SECONDS
         value: "3600"
       - key: SOCIAL_MAX_CONCURRENT_DOWNLOADS
-        value: "2"
+        value: "1"
       - key: SOCIAL_TRANSCODE_TIMEOUT_SECONDS
         value: "240"
       - key: FILE_TTL_SECONDS
-        value: "1800"
+        value: "600"
+      - key: MAX_TEMP_TOTAL_MB
+        value: "350"
       - key: RATE_LIMIT_COUNT
         value: "40"
       - key: RATE_LIMIT_WINDOW_SECONDS
         value: "300"
       - key: INSPECT_MAX_CONCURRENT
-        value: "4"
+        value: "2"
+      - key: PREVIEW_MAX_CONCURRENT
+        value: "3"
+      - key: BGUTIL_MAX_HEAP_MB
+        value: "128"
       - key: BGUTIL_POT_PROVIDER_ENABLED
         value: "1"
       - key: BGUTIL_POT_PROVIDER_URL

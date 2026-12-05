@@ -33,7 +33,6 @@ ROTATIONS=0
 FAILURES=0
 LAST_OK=0
 LAST_FAIL=0
-LAST_ROTATE=0
 NEXT_SLOT=0
 
 now() { date +%s; }
@@ -147,39 +146,55 @@ file_age() {
   echo $(( $(now) - m ))
 }
 
+slot_last_rotate() {
+  f="$ROOT/slot-$1.last_rotate"
+  if [ -s "$f" ]; then num "$(cat "$f" 2>/dev/null)" 0; else echo 0; fi
+}
+
+set_slot_last_rotate() {
+  echo "$2" > "$ROOT/slot-$1.last_rotate" 2>/dev/null || true
+}
+
 [ "$SIZE" -lt 1 ] && SIZE=1
-log "aktif: interval ${INTERVAL}s, jeda minimal ${MIN_GAP}s, tenggang ${GRACE}s, slot ${SIZE}"
+log "aktif: interval ${INTERVAL}s, jeda minimal per-slot ${MIN_GAP}s, tenggang ${GRACE}s, slot ${SIZE}"
 write_status
-# Beri waktu tunnel awal di start.sh selesai bergabung ke pool.
-sleep "${WARP_ROTATE_INITIAL_DELAY_SECONDS:-120}"
+# Beri waktu singkat bagi tunnel awal di start.sh selesai bergabung ke pool.
+sleep "${WARP_ROTATE_INITIAL_DELAY_SECONDS:-20}"
 LAST_SCHEDULED="$(now)"
 
 while :; do
   sleep "$TICK"
   t="$(now)"
-  [ $((t - LAST_ROTATE)) -lt "$MIN_GAP" ] && continue
   did=0
-  # 1) reaktif: tunnel yang baru kena blokir
+  # 1) reaktif: tunnel yang baru kena blokir (jeda MIN_GAP dilacak per-slot)
   s=0
   while [ "$s" -lt "$SIZE" ]; do
     port="$(slot_port "$s")"
     flag="$ROOT/rotate-$port"
     if [ -e "$flag" ]; then
-      rm -f "$flag"
-      rotate_slot "$s" "diblokir YouTube"
-      LAST_ROTATE="$(now)"; did=1; write_status
-      break
+      last_slot="$(slot_last_rotate "$s")"
+      if [ $((t - last_slot)) -ge "$MIN_GAP" ]; then
+        rm -f "$flag"
+        rotate_slot "$s" "diblokir YouTube"
+        set_slot_last_rotate "$s" "$(now)"
+        did=1
+        write_status
+      fi
     fi
     s=$((s + 1))
   done
   [ "$did" = "1" ] && continue
-  # 2) terjadwal: hanya bila YouTube dipakai belakangan ini
+  # 2) terjadwal: hanya bila YouTube dipakai belakangan ini dan slot terkait sudah lewat MIN_GAP
   if [ $((t - LAST_SCHEDULED)) -ge "$INTERVAL" ]; then
     LAST_SCHEDULED="$t"
     if [ "$(file_age "$ROOT/active")" -le $((INTERVAL * 2)) ]; then
-      rotate_slot "$NEXT_SLOT" "terjadwal"
+      last_slot="$(slot_last_rotate "$NEXT_SLOT")"
+      if [ $((t - last_slot)) -ge "$MIN_GAP" ]; then
+        rotate_slot "$NEXT_SLOT" "terjadwal"
+        set_slot_last_rotate "$NEXT_SLOT" "$(now)"
+        write_status
+      fi
       NEXT_SLOT=$(( (NEXT_SLOT + 1) % SIZE ))
-      LAST_ROTATE="$(now)"; write_status
     fi
   fi
 done

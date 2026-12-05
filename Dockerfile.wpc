@@ -30,6 +30,9 @@ RUN pip install --no-cache-dir -r requirements.txt -r requirements-wpc.txt \
     && pip uninstall -y bgutil-ytdlp-pot-provider
 COPY app.py ./app.py
 COPY pot_telemetry.py ./pot_telemetry.py
+RUN useradd -m -u 10001 -s /bin/sh petik \
+    && chown -R petik:petik /app
 
+USER petik
 EXPOSE 10000
-CMD ["sh", "-c", "exec uvicorn app:app --host 0.0.0.0 --port ${PORT:-10000}"]
+CMD ["sh", "-c", "exec uvicorn app:app --host 0.0.0.0 --port ${PORT:-10000} --limit-concurrency 24 --timeout-keep-alive 15"]

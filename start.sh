@@ -95,25 +95,40 @@ if [ "${YOUTUBE_WARP_ENABLED:-0}" = "1" ] && [ -z "${YOUTUBE_PROXY:-}" ] \
   echo "[Petik] Preparing Cloudflare WARP pool (${WARP_POOL_SIZE} tunnels) for YouTube"
   rm -rf "$WARP_ROOT"; mkdir -p "$WARP_ROOT"; : > "$WARP_POOL_FILE"
   export YOUTUBE_PROXY_POOL_FILE="$WARP_POOL_FILE"
-  # First tunnel is synchronous so the API starts with at least one route.
-  if ( warp_start_tunnel 0 ); then
-    export YOUTUBE_WARP_ACTIVE=1
-  else
-    echo "[Petik] WARNING: first WARP tunnel failed; YouTube will use the direct Render IP"
-    tail -n 10 /tmp/petik-wgcf-0.log /tmp/petik-wireproxy-0.log 2>/dev/null || true
+  # Start tunnels synchronously until at least one succeeds so YOUTUBE_WARP_ACTIVE=1
+  # is exported even if slot 0 fails and slot 1 (or later) succeeds.
+  first_ok=-1
+  s=0
+  while [ "$s" -lt "$WARP_POOL_SIZE" ]; do
+    if ( warp_start_tunnel "$s" ); then
+      export YOUTUBE_WARP_ACTIVE=1
+      first_ok="$s"
+      break
+    else
+      echo "[Petik] WARNING: WARP tunnel $s failed during startup"
+      tail -n 10 "/tmp/petik-wgcf-$s.log" "/tmp/petik-wireproxy-$s.log" 2>/dev/null || true
+    fi
+    s=$((s + 1))
+  done
+  if [ "${YOUTUBE_WARP_ACTIVE:-0}" != "1" ]; then
+    echo "[Petik] WARNING: all initial WARP tunnels failed; YouTube will fall back to direct IP until rotator recovers"
   fi
-  # Extra tunnels start in the background and join the pool when verified.
-  (
-    s=1
-    while [ "$s" -lt "$WARP_POOL_SIZE" ]; do
-      sleep 4
-      ( warp_start_tunnel "$s" ) || echo "[Petik] WARNING: WARP tunnel $s failed (pool continues without it)"
-      s=$((s + 1))
-    done
-  ) &
+  # Remaining tunnels start in the background and join the pool when verified.
+  next_slot=$((first_ok + 1))
+  if [ "$first_ok" -ge 0 ] && [ "$next_slot" -lt "$WARP_POOL_SIZE" ]; then
+    (
+      s="$next_slot"
+      while [ "$s" -lt "$WARP_POOL_SIZE" ]; do
+        sleep 4
+        ( warp_start_tunnel "$s" ) || echo "[Petik] WARNING: WARP tunnel $s failed (pool continues without it)"
+        s=$((s + 1))
+      done
+    ) &
+  fi
   cd "$APP_DIR" || true
-  # v1.20: rotasi identitas WARP otomatis (gratis). Matikan dengan WARP_ROTATE_ENABLED=0.
-  if [ "${YOUTUBE_WARP_ACTIVE:-0}" = "1" ] && [ "${WARP_ROTATE_ENABLED:-1}" != "0" ] && [ -f "$APP_DIR/warp_rotate.sh" ]; then
+  # v1.32: always start WARP identity rotator whenever WARP is enabled and rotator is not disabled,
+  # even if slot 0 failed (or if initial slots failed transiently).
+  if [ "${YOUTUBE_WARP_ENABLED:-0}" = "1" ] && [ "${WARP_ROTATE_ENABLED:-1}" != "0" ] && [ -f "$APP_DIR/warp_rotate.sh" ]; then
     echo "[Petik] Starting WARP identity rotator (interval ${WARP_ROTATE_INTERVAL_SECONDS:-600}s)"
     WARP_STATE_DIR="$WARP_ROOT" sh "$APP_DIR/warp_rotate.sh" >/tmp/petik-warp-rotate.log 2>&1 &
   fi
@@ -123,7 +138,7 @@ if [ "$BGUTIL_ENABLED" = "1" ] && command -v deno >/dev/null 2>&1 && [ -f "$BGUT
   echo "[Petik] Starting private BgUtils PO Token provider on ${BGUTIL_HOST}:${BGUTIL_PORT}"
   (
     cd "$BGUTIL_DIR/node_modules" || exit 1
-    exec deno run --v8-flags="--max-old-space-size=${BGUTIL_MAX_HEAP_MB:-160}" --allow-env --allow-net --allow-ffi=. --allow-read=. \
+    exec deno run --v8-flags="--max-old-space-size=${BGUTIL_MAX_HEAP_MB:-128}" --allow-env --allow-net --allow-ffi=. --allow-read=. \
       ../src/main.ts --host "$BGUTIL_HOST" --port "$BGUTIL_PORT"
   ) >/tmp/petik-bgutil-provider.log 2>&1 &
   BGUTIL_PID=$!
@@ -179,4 +194,4 @@ if [ "$BGUTIL_READY" = "1" ] && [ -f "$APP_DIR/pot_telemetry.py" ]; then
 fi
 
 export MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-2}"
-exec uvicorn app:app --host 0.0.0.0 --port "${PORT:-10000}"
+exec uvicorn app:app --host 0.0.0.0 --port "${PORT:-10000}" --limit-concurrency 24 --timeout-keep-alive 15
