@@ -327,9 +327,9 @@ class TestV132Hardening(unittest.TestCase):
                 ino2 = os.stat(p2).st_ino
                 self.assertEqual(ino1, ino2)
                 self.assertEqual(Path(p1).read_text(encoding="utf-8"), sample)
-                # Cookie-configured client chain prefers web, web_safari, tv ahead of tv_samsung
+                # Cookie-configured client chain prefers web_creator, tv_simply, web, web_safari, tv ahead of tv_samsung
                 chain = api._youtube_client_candidates(provider_ready=True)
-                self.assertEqual(chain[:3], ["web", "web_safari", "tv"])
+                self.assertEqual(chain[:5], ["web_creator", "tv_simply", "web", "web_safari", "tv"])
                 self.assertLess(chain.index("tv"), chain.index("tv_samsung"))
                 api._cleanup_youtube_cookie_file()
             finally:
@@ -395,7 +395,7 @@ class TestV132Hardening(unittest.TestCase):
         try:
             pub = api.health(_FakeReq(), detail=0)
             self.assertEqual(probed, [])
-            self.assertEqual(pub["version"], "1.33.1")
+            self.assertEqual(pub["version"], "1.33.2")
             self.assertNotIn("youtubeWarpPool", pub)
             self.assertNotIn("runtime", pub)
             self.assertNotIn("memory", pub)
