@@ -1,16 +1,16 @@
-# Petik Universal Extractor API (`v1.33.2`)
+# Petik Universal Extractor API (`v1.33.3`)
 
 Backend ringan berbasis FastAPI + `yt-dlp` + `gallery-dl` + `ffmpeg` untuk **Petik Downloader** dan **VideoPlayer Vocal Remover** di Render Free (512 MB RAM).
 
 ## Peran Layanan (`PETIK_ROLE`)
 
 Satu repositori ini dipakai oleh dua service Render:
-- **`PETIK_ROLE=youtube`**: khusus YouTube (mendukung `YOUTUBE_COOKIES_B64` dengan client default `web_creator`, `tv_simply`, `web`, `web_safari`, `tv`, plus cadangan Innertube IOS audio via proxy, Piped API publik, Cloudflare WARP SOCKS5 pool, dan BgUtils PO Token provider). Untuk hemat RAM 512 MB saat `YOUTUBE_COOKIES_B64` aktif, disarankan `YOUTUBE_WARP_ENABLED=0`.
+- **`PETIK_ROLE=youtube`**: khusus YouTube (mendukung `YOUTUBE_COOKIES_B64` dengan client default `web_creator`, `tv_simply`, `web`, `web_safari`, `tv`, plus cadangan Innertube IOS audio via proxy, Piped API publik, Cloudflare WARP SOCKS5 pool, dan BgUtils PO Token provider). Untuk hemat RAM 512 MB saat `YOUTUBE_COOKIES_B64` aktif, disarankan `YOUTUBE_WARP_ENABLED=0` dan `BGUTIL_POT_PROVIDER_ENABLED=0`.
 - **`PETIK_ROLE=social`**: 20 layanan sosial & web publik (Instagram, Facebook, TikTok, X/Twitter, Reddit, Vimeo, Pinterest, SoundCloud, Telegram, Threads, Snapchat, Dailymotion, LinkedIn, **Twitch**, **Bluesky**, **Bilibili**, **Streamable**, Spotify/Apple Music metadata, serta tautan web publik non-DRM). WARP & BgUtils otomatis nonaktif pada peran ini.
 
 ## Endpoint Utama
 
-- `GET /` & `GET /health` — status layanan ringan bebas probe (versi `1.33.2`), limit unduhan, dan kapabilitas publik.
+- `GET /` & `GET /health` — status layanan ringan bebas probe (versi `1.33.3`), limit unduhan, dan kapabilitas publik.
 - `GET /api/diagnostics/health` (atau `GET /health?detail=1`) — diagnostik detail khusus admin (mewajibkan `X-Petik-Admin-Token` / `X-Petik-Restart-Token`).
 - `POST /api/inspect` — membaca metadata, opsi kualitas video/audio, dan URL preview.
 - `POST /api/download` & `POST /` — mengunduh video/audio dan mengembalikan tautan token sementara `/api/file/{token}` (TTL default 10 menit).
@@ -20,8 +20,9 @@ Satu repositori ini dipakai oleh dua service Render:
 - `GET /api/progress` — status progres unduhan aktif (dengan rate-limit ringan).
 - `POST /api/youtube/restart` — restart terkontrol khusus admin (fail-closed HTTP 503 bila `YOUTUBE_RESTART_TOKEN` belum dikonfigurasi).
 
-## Pembaruan Terbaru (`v1.33.0` – `v1.33.2`)
+## Pembaruan Terbaru (`v1.33.0` – `v1.33.3`)
 
+- **Perbaikan Ekstraksi Audio Video Panjang & Hemat RAM Render (`v1.33.3`):** `_extract_audio_from_video_file()` kini memakai `max_bytes=MAX_FILE_BYTES` (260 MB untuk YouTube) saat dipanggil dari `/api/download` alih-alih batas galeri 20 MB; dan saat `BGUTIL_POT_PROVIDER_ENABLED=0`, `yt-dlp` diberi `fetch_pot=never` agar plugin `bgutil:script-deno` tidak memicu lonjakan RAM ~500 MB.
 - **Platform & Normalisasi Tautan:** tambah layanan first-class `twitch`, `bluesky`, `bilibili`, `streamable`, dan `lnkd.in`, serta ekstraksi URL otomatis dari teks share & pembuka bungkus Google Redirect/AMP (`google.*/url?q=...`, `/amp/s/...`).
 - **Cadangan Ekstraktor Multi-Lapis:** Innertube IOS audio via `_youtube_proxy()`, Piped API publik (`PETIK_PIPED_APIS`), `vxtwitter`/`fxtwitter` untuk X, `tikwm` untuk TikTok, dan Dailymotion metadata API.
 - **Default Cookie YouTube Lebih Stabil:** saat `YOUTUBE_COOKIES_B64` aktif, prioritas client otomatis menyertakan `web_creator` dan `tv_simply` sebelum `web`/`web_safari`/`tv`, dan User-Agent diagnostik mengikuti `APP_VERSION` otomatis.

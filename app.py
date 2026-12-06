@@ -48,7 +48,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from yt_dlp import YoutubeDL
 
-APP_VERSION = "1.33.2"
+APP_VERSION = "1.33.3"
 MAX_GALLERY_ITEMS = max(1, min(30, int(os.getenv("MAX_GALLERY_ITEMS", "20"))))
 MAX_GALLERY_SOURCE_ITEMS = MAX_GALLERY_ITEMS * 2  # Mixed carousels can contain video entries between photos.
 MAX_GALLERY_FILE_BYTES = int(os.getenv("MAX_GALLERY_FILE_MB", "20")) * 1024 * 1024
@@ -2286,6 +2286,11 @@ def _yt_common_options(platform: str | None = None, youtube_client: str | None =
         elif provider.get("ready") and client in YOUTUBE_CLIENTS_WITH_PROVIDER:
             extractor_args.setdefault("youtube", {})
             extractor_args["youtubepot-bgutilhttp"] = {"base_url": [provider.get("clientBaseUrl") or provider["baseUrl"]]}
+        elif os.getenv("BGUTIL_POT_PROVIDER_ENABLED", "1").strip() == "0":
+            # Prevent yt-dlp's bundled bgutil:script-deno plugin from spawning Deno
+            # (which spikes ~250-300 MB RAM on 512 MB Render Free instances).
+            extractor_args.setdefault("youtube", {})
+            extractor_args["youtube"].setdefault("fetch_pot", ["never"])
         proxy = _youtube_proxy()
         if proxy:
             options["proxy"] = proxy
@@ -4708,7 +4713,7 @@ def _transcode_media_file(path: Path, media_type: str, settings: dict, max_bytes
         raise RuntimeError("Konversi media melewati batas waktu server.") from exc
 
 
-def _extract_audio_from_video_file(path: Path) -> Path:
+def _extract_audio_from_video_file(path: Path, max_bytes: int | None = None) -> Path:
     """Extract the first real audio stream, copying its codec when a safe container is known."""
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
@@ -4757,7 +4762,8 @@ def _extract_audio_from_video_file(path: Path) -> Path:
             if any(term in reason.lower() for term in ("matches no streams", "stream map", "does not contain any stream", "no such file")):
                 reason = "Video ini tidak memiliki trek audio yang dapat diekstrak."
             raise RuntimeError(reason)
-        if output.stat().st_size > MAX_GALLERY_FILE_BYTES:
+        limit = max_bytes or MAX_GALLERY_FILE_BYTES
+        if output.stat().st_size > limit:
             output.unlink(missing_ok=True)
             raise RuntimeError("Hasil audio melebihi batas ukuran berkas Petik.")
         path.unlink(missing_ok=True)
@@ -6362,7 +6368,7 @@ def _download_media_impl(url: str, mode: str, quality: str, reuse_info: dict | N
                 # Several social extractors (notably Pinterest/X) expose one
                 # muxed video URL instead of a distinct audio-only format.
                 # Extract its real audio stream before validating the result.
-                file_path = _extract_audio_from_video_file(file_path)
+                file_path = _extract_audio_from_video_file(file_path, max_bytes=MAX_FILE_BYTES)
             if mode == "audio" and (output_format != "original" or audio_quality != "best"):
                 file_path = _transcode_media_file(
                     file_path, "audio",
