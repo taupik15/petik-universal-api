@@ -48,7 +48,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from yt_dlp import YoutubeDL
 
-APP_VERSION = "1.33.0"
+APP_VERSION = "1.33.1"
 MAX_GALLERY_ITEMS = max(1, min(30, int(os.getenv("MAX_GALLERY_ITEMS", "20"))))
 MAX_GALLERY_SOURCE_ITEMS = MAX_GALLERY_ITEMS * 2  # Mixed carousels can contain video entries between photos.
 MAX_GALLERY_FILE_BYTES = int(os.getenv("MAX_GALLERY_FILE_MB", "20")) * 1024 * 1024
@@ -2404,11 +2404,17 @@ def _try_youtube_innertube_ios_audio(url: str) -> dict | None:
         "Content-Type": "application/json",
     }
     try:
+        proxy_url = _youtube_proxy()
+        post_kwargs = {
+            "json": payload,
+            "headers": headers,
+            "timeout": 12.0,
+        }
+        if proxy_url:
+            post_kwargs["proxy"] = proxy_url
         resp = httpx.post(
             "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
-            json=payload,
-            headers=headers,
-            timeout=12.0,
+            **post_kwargs,
         )
         if resp.status_code != 200:
             return None
@@ -2460,6 +2466,85 @@ def _try_youtube_innertube_ios_audio(url: str) -> dict | None:
         "_petik_youtube_client": "innertube_ios_audio",
         "_petik_fallback": "innertube_ios_audio",
     }
+
+
+def _try_youtube_piped_fallback(url: str) -> dict | None:
+    """Last-resort YouTube fallback via public Piped API instances (non-Render IP)
+    when yt-dlp and Innertube IOS both hit datacenter anti-bot blocks."""
+    if not _fallback_extractors_enabled():
+        return None
+    video_id = _extract_youtube_video_id(url)
+    if not video_id:
+        return None
+    raw_bases = os.getenv(
+        "PETIK_PIPED_APIS",
+        "https://api.piped.private.coffee,https://pipedapi.kavin.rocks",
+    )
+    bases = [b.strip().rstrip("/") for b in raw_bases.split(",") if b.strip().startswith("https://")]
+    for base in bases[:3]:
+        try:
+            resp = httpx.get(
+                f"{base}/streams/{video_id}",
+                headers={"User-Agent": "Petik/1.33", "Accept": "application/json"},
+                timeout=10.0,
+                follow_redirects=True,
+            )
+            if resp.status_code != 200:
+                continue
+            data = resp.json()
+        except Exception:
+            continue
+        if not isinstance(data, dict) or data.get("error"):
+            continue
+        formats = []
+        for idx, item in enumerate(data.get("audioStreams") or []):
+            if not isinstance(item, dict):
+                continue
+            murl = str(item.get("url") or "").strip()
+            if not murl.startswith("https://"):
+                continue
+            mime = str(item.get("mimeType") or "").lower()
+            ext = "m4a" if ("mp4" in mime or "m4a" in mime) else ("webm" if "webm" in mime else "m4a")
+            abr = round(float(item.get("bitrate") or 128000) / 1000.0, 1)
+            formats.append({
+                "format_id": f"piped-a-{idx}",
+                "url": murl,
+                "ext": ext,
+                "vcodec": "none",
+                "acodec": str(item.get("codec") or ("mp4a.40.2" if ext == "m4a" else "opus")),
+                "abr": abr,
+                "tbr": abr,
+            })
+        for idx, item in enumerate(data.get("videoStreams") or []):
+            if not isinstance(item, dict) or item.get("videoOnly"):
+                continue
+            murl = str(item.get("url") or "").strip()
+            if not murl.startswith("https://"):
+                continue
+            h_raw = str(item.get("height") or "").strip()
+            height = int(h_raw) if h_raw.isdigit() else None
+            formats.append({
+                "format_id": f"piped-v-{idx}",
+                "url": murl,
+                "ext": "mp4",
+                "vcodec": str(item.get("codec") or "avc1"),
+                "acodec": "mp4a.40.2",
+                "height": height,
+            })
+        if formats:
+            dur = data.get("duration")
+            return {
+                "id": video_id,
+                "title": str(data.get("title") or f"YouTube {video_id}").strip()[:120] or f"YouTube {video_id}",
+                "uploader": str(data.get("uploader") or ""),
+                "duration": int(dur) if str(dur or "").isdigit() else None,
+                "thumbnail": str(data.get("thumbnailUrl") or f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"),
+                "webpage_url": url,
+                "formats": formats,
+                "_petik_youtube_client": "piped_fallback",
+                "_petik_fallback": "piped_fallback",
+            }
+    return None
 
 
 def _try_vxtwitter_extract(url: str) -> dict | None:
@@ -2753,6 +2838,12 @@ def _extract_info_impl(url: str) -> dict:
                 info = ios_audio
                 selected_client = "innertube_ios_audio"
                 _record_youtube_attempt("innertube_ios_audio", "success")
+            else:
+                piped_info = _try_youtube_piped_fallback(url)
+                if piped_info is not None:
+                    info = piped_info
+                    selected_client = "piped_fallback"
+                    _record_youtube_attempt("piped_fallback", "success")
         if info is None:
             detail = str(last_exception)[:240] if last_exception else "YouTube tidak mengembalikan media yang dapat diunduh."
             _finish_youtube_diagnostics(
