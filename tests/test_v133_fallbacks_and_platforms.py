@@ -162,3 +162,27 @@ def test_dailymotion_metadata_fallback(monkeypatch):
     assert info["_petik_fallback"] == "dailymotion_metadata"
     assert len(info["formats"]) == 2
 
+
+def test_youtube_piped_fallback(monkeypatch):
+    monkeypatch.setenv("PETIK_TEST_ALLOW_FALLBACK", "1")
+    piped_payload = {
+        "title": "Piped Song",
+        "uploader": "ChannelID",
+        "duration": 210,
+        "thumbnailUrl": "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg",
+        "audioStreams": [
+            {"url": "https://pipedproxy.example/audio.m4a", "mimeType": "audio/mp4", "bitrate": 131000, "codec": "mp4a.40.2"}
+        ],
+        "videoStreams": [
+            {"url": "https://pipedproxy.example/video360.mp4", "height": 360, "videoOnly": False, "codec": "avc1"}
+        ],
+    }
+    with patch.object(petik_app.httpx, "get", return_value=_fake_resp(200, piped_payload)):
+        info = petik_app._try_youtube_piped_fallback("https://youtu.be/dQw4w9WgXcQ")
+    assert info is not None
+    assert info["id"] == "dQw4w9WgXcQ"
+    assert info["title"] == "Piped Song"
+    assert info["_petik_youtube_client"] == "piped_fallback"
+    assert len(info["formats"]) == 2
+
+
