@@ -26,15 +26,15 @@ class GenericWebTests(unittest.TestCase):
         api.SERVICE_ROLE = self._orig_role
 
     def test_version_and_services(self):
-        self.assertEqual(api.APP_VERSION, "1.32.0")
+        self.assertEqual(api.APP_VERSION, "1.33.0")
         self.assertIn("web", api.ALL_SERVICES)
 
     def test_public_web_url_accepted_on_social_and_all(self):
         for role in ("social", "all"):
             api.SERVICE_ROLE = role
-            url, platform = api._normalise_and_validate("https://streamable.com/abc123")
+            url, platform = api._normalise_and_validate("https://example.org/watch/abc123")
             self.assertEqual(platform, "web")
-            self.assertEqual(url, "https://streamable.com/abc123")
+            self.assertEqual(url, "https://example.org/watch/abc123")
             url2, platform2 = api._normalise_and_validate("https://media.example.org/clips/demo.mp4")
             self.assertEqual(platform2, "web")
             self.assertEqual(url2, "https://media.example.org/clips/demo.mp4")
