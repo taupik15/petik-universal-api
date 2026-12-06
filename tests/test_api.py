@@ -1169,7 +1169,7 @@ def test_instagram_public_fallback_uses_anonymous_graphql_session(monkeypatch):
 def test_health_reports_gallery_and_public_fallback_capabilities(monkeypatch):
     monkeypatch.setenv("YOUTUBE_RESTART_TOKEN", "test-admin-token")
     body = client.get("/api/diagnostics/health", headers={"X-Petik-Admin-Token": "test-admin-token"}).json()
-    assert body["version"] == "1.33.2"
+    assert body["version"] == "1.33.3"
     assert body["youtubeClientFallbacks"] in (
         ["tv_samsung", "web_safari"],
         ["mweb", "web_safari", "tv_samsung"],
@@ -3651,7 +3651,8 @@ def test_single_video_audio_download_extracts_track_when_ytdlp_returns_muxed_vid
             Path(outtmpl).write_bytes(b"fake-muxed-video")
             return {"id": "x-video", "title": "X video"}
 
-    def extract_audio(path):
+    def extract_audio(path, max_bytes=None):
+        assert max_bytes == api.MAX_FILE_BYTES
         captured["extract"] += 1
         audio = path.with_name("x-video-audio.m4a")
         audio.write_bytes(b"audio-stream")
@@ -3672,7 +3673,7 @@ def test_single_video_audio_download_extracts_track_when_ytdlp_returns_muxed_vid
 def test_health_reports_x_tiktok_reddit_and_pinterest_resolvers(monkeypatch):
     monkeypatch.setenv("YOUTUBE_RESTART_TOKEN", "test-admin-token")
     body = client.get("/api/diagnostics/health", headers={"X-Petik-Admin-Token": "test-admin-token"}).json()
-    assert body["version"] == "1.33.2"
+    assert body["version"] == "1.33.3"
     assert body["pinterestMediaResolver"] == "gallery-dl+yt-dlp+pin-resource+embedded-redux+pinimg-direct"
     assert body["redditPublicMediaResolver"] == "gallery-dl+anonymous-page-html+old-reddit-html-best-effort+shreddit-player+post-json-best-effort+reddit-cdn"
     assert body["redditPublicDiagnostics"]["lastOutcome"] in {"not-run", "page_received", "no_media"}

@@ -395,7 +395,7 @@ class TestV132Hardening(unittest.TestCase):
         try:
             pub = api.health(_FakeReq(), detail=0)
             self.assertEqual(probed, [])
-            self.assertEqual(pub["version"], "1.33.2")
+            self.assertEqual(pub["version"], "1.33.3")
             self.assertNotIn("youtubeWarpPool", pub)
             self.assertNotIn("runtime", pub)
             self.assertNotIn("memory", pub)
