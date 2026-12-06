@@ -48,7 +48,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from yt_dlp import YoutubeDL
 
-APP_VERSION = "1.33.1"
+APP_VERSION = "1.33.2"
 MAX_GALLERY_ITEMS = max(1, min(30, int(os.getenv("MAX_GALLERY_ITEMS", "20"))))
 MAX_GALLERY_SOURCE_ITEMS = MAX_GALLERY_ITEMS * 2  # Mixed carousels can contain video entries between photos.
 MAX_GALLERY_FILE_BYTES = int(os.getenv("MAX_GALLERY_FILE_MB", "20")) * 1024 * 1024
@@ -2140,9 +2140,9 @@ def _youtube_client_candidates(
     provider_ready: bool, preferred: str | None = None, wpc_ready: bool = False
 ) -> list[str]:
     if _youtube_cookie_configured():
-        # Cookie-authenticated sessions work best with web/web_safari/tv clients;
+        # Cookie-authenticated sessions work reliably with web_creator/tv_simply/web/web_safari/tv;
         # keep them ahead of tv_samsung (which is primarily an anonymous client).
-        candidates = ["web", "web_safari", "tv"]
+        candidates = ["web_creator", "tv_simply", "web", "web_safari", "tv"]
         if provider_ready or wpc_ready:
             candidates.append("mweb")
         candidates.append("tv_samsung")
@@ -7245,7 +7245,7 @@ def youtube_network_diagnostics(request: Request):
         try:
             req = urllib.request.Request(
                 target,
-                headers={"User-Agent": "Mozilla/5.0 Petik-Network-Diagnostic/1.32.0", "Accept": "*/*"},
+                headers={"User-Agent": f"Mozilla/5.0 Petik-Network-Diagnostic/{APP_VERSION}", "Accept": "*/*"},
                 method="GET",
             )
             with urllib.request.urlopen(req, timeout=8) as response:

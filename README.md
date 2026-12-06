@@ -1,16 +1,16 @@
-# Petik Universal Extractor API (`v1.32.0`)
+# Petik Universal Extractor API (`v1.33.2`)
 
 Backend ringan berbasis FastAPI + `yt-dlp` + `gallery-dl` + `ffmpeg` untuk **Petik Downloader** dan **VideoPlayer Vocal Remover** di Render Free (512 MB RAM).
 
 ## Peran Layanan (`PETIK_ROLE`)
 
 Satu repositori ini dipakai oleh dua service Render:
-- **`PETIK_ROLE=youtube`**: khusus YouTube (Cloudflare WARP SOCKS5 pool + BgUtils PO Token provider + rotasi identitas WARP + endpoint `/api/youtube/restart`).
-- **`PETIK_ROLE=social`**: platform sosial & web publik (TikTok, Instagram, Facebook, X/Twitter, Reddit, Pinterest, Threads, Vimeo, Dailymotion, LinkedIn, SoundCloud, serta tautan web publik non-DRM). WARP & BgUtils otomatis nonaktif pada peran ini.
+- **`PETIK_ROLE=youtube`**: khusus YouTube (mendukung `YOUTUBE_COOKIES_B64` dengan client default `web_creator`, `tv_simply`, `web`, `web_safari`, `tv`, plus cadangan Innertube IOS audio via proxy, Piped API publik, Cloudflare WARP SOCKS5 pool, dan BgUtils PO Token provider). Untuk hemat RAM 512 MB saat `YOUTUBE_COOKIES_B64` aktif, disarankan `YOUTUBE_WARP_ENABLED=0`.
+- **`PETIK_ROLE=social`**: 20 layanan sosial & web publik (Instagram, Facebook, TikTok, X/Twitter, Reddit, Vimeo, Pinterest, SoundCloud, Telegram, Threads, Snapchat, Dailymotion, LinkedIn, **Twitch**, **Bluesky**, **Bilibili**, **Streamable**, Spotify/Apple Music metadata, serta tautan web publik non-DRM). WARP & BgUtils otomatis nonaktif pada peran ini.
 
 ## Endpoint Utama
 
-- `GET /` & `GET /health` — status layanan ringan bebas probe (versi `1.32.0`), limit unduhan, dan kapabilitas publik.
+- `GET /` & `GET /health` — status layanan ringan bebas probe (versi `1.33.2`), limit unduhan, dan kapabilitas publik.
 - `GET /api/diagnostics/health` (atau `GET /health?detail=1`) — diagnostik detail khusus admin (mewajibkan `X-Petik-Admin-Token` / `X-Petik-Restart-Token`).
 - `POST /api/inspect` — membaca metadata, opsi kualitas video/audio, dan URL preview.
 - `POST /api/download` & `POST /` — mengunduh video/audio dan mengembalikan tautan token sementara `/api/file/{token}` (TTL default 10 menit).
@@ -20,12 +20,18 @@ Satu repositori ini dipakai oleh dua service Render:
 - `GET /api/progress` — status progres unduhan aktif (dengan rate-limit ringan).
 - `POST /api/youtube/restart` — restart terkontrol khusus admin (fail-closed HTTP 503 bila `YOUTUBE_RESTART_TOKEN` belum dikonfigurasi).
 
+## Pembaruan Terbaru (`v1.33.0` – `v1.33.2`)
+
+- **Platform & Normalisasi Tautan:** tambah layanan first-class `twitch`, `bluesky`, `bilibili`, `streamable`, dan `lnkd.in`, serta ekstraksi URL otomatis dari teks share & pembuka bungkus Google Redirect/AMP (`google.*/url?q=...`, `/amp/s/...`).
+- **Cadangan Ekstraktor Multi-Lapis:** Innertube IOS audio via `_youtube_proxy()`, Piped API publik (`PETIK_PIPED_APIS`), `vxtwitter`/`fxtwitter` untuk X, `tikwm` untuk TikTok, dan Dailymotion metadata API.
+- **Default Cookie YouTube Lebih Stabil:** saat `YOUTUBE_COOKIES_B64` aktif, prioritas client otomatis menyertakan `web_creator` dan `tv_simply` sebelum `web`/`web_safari`/`tv`, dan User-Agent diagnostik mengikuti `APP_VERSION` otomatis.
+
 ## Pembaruan Pra-Publik (`v1.32.0` Production Hardening)
 
 - **YouTube Anti-Bot & Pemulihan WARP**:
   - Invalidasi token BgUtils otomatis saat proxy WARP dibakar (`_burn_youtube_proxy`) agar tunnel baru tidak memakai token IP lama.
   - Format HLS valid dari `web_safari` kini diterima penuh; `YOUTUBE_CLIENTS_WITH_PROVIDER` diperluas ke `mweb`, `web_safari`, `web`, `web_embedded`.
-  - Penulisan file cookie YouTube atomik (`mkstemp` + `os.replace`, hash cache, mode `0o600`) tanpa truncation race, dan prioritas client kompatibel cookie (`web`, `web_safari`, `tv`) saat `YOUTUBE_COOKIES_B64` aktif.
+  - Penulisan file cookie YouTube atomik (`mkstemp` + `os.replace`, hash cache, mode `0o600`) tanpa truncation race.
   - `start.sh` mengekspor `YOUTUBE_WARP_ACTIVE=1` bila slot mana pun berhasil dan selalu menyalakan `warp_rotate.sh`; `warp_rotate.sh` memakai jeda awal 20 detik serta pelacakan `LAST_ROTATE` per-slot.
 - **Keamanan & Proteksi Abuse Publik**:
   - Fail-closed HTTP 503 pada `/api/youtube/restart` dan `/api/diagnostics/health` bila `YOUTUBE_RESTART_TOKEN` kosong; `GET /health` ringan tanpa probe sinkron atau kebocoran konfigurasi internal.
