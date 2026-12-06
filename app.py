@@ -48,7 +48,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from yt_dlp import YoutubeDL
 
-APP_VERSION = "1.32.0"
+APP_VERSION = "1.33.0"
 MAX_GALLERY_ITEMS = max(1, min(30, int(os.getenv("MAX_GALLERY_ITEMS", "20"))))
 MAX_GALLERY_SOURCE_ITEMS = MAX_GALLERY_ITEMS * 2  # Mixed carousels can contain video entries between photos.
 MAX_GALLERY_FILE_BYTES = int(os.getenv("MAX_GALLERY_FILE_MB", "20")) * 1024 * 1024
@@ -83,7 +83,8 @@ TEMP_ROOT.mkdir(parents=True, exist_ok=True)
 ALL_SERVICES = [
     "youtube", "instagram", "facebook", "tiktok", "twitter",
     "reddit", "vimeo", "pinterest", "soundcloud", "telegram", "threads", "snapchat",
-    "dailymotion", "linkedin", "spotify", "applemusic", "web",
+    "dailymotion", "linkedin", "twitch", "bluesky", "bilibili", "streamable",
+    "spotify", "applemusic", "web",
 ]
 
 
@@ -167,7 +168,12 @@ HOSTS = {
     "threads.net", "threads.com",
     "snapchat.com",
     "dailymotion.com", "dai.ly",
-    "linkedin.com", "spotify.com", "spotify.link", "music.apple.com", "itunes.apple.com", "apple.co",
+    "linkedin.com", "lnkd.in",
+    "twitch.tv", "clips.twitch.tv",
+    "bsky.app",
+    "bilibili.com", "b23.tv", "bilibili.tv",
+    "streamable.com",
+    "spotify.com", "spotify.link", "music.apple.com", "itunes.apple.com", "apple.co",
 }
 
 app = FastAPI(title="Petik Universal Extractor API", version=APP_VERSION)
@@ -1094,8 +1100,47 @@ def _resolve_safe_web_url(url: str) -> str:
     return url
 
 
+def _unwrap_share_and_google_url(raw_url: str) -> str:
+    """Extract the first http(s) URL from pasted share text and unwrap Google
+    redirect / AMP wrapper links (e.g. google.com/url?q=... or /amp/s/...)."""
+    text = (raw_url or "").strip().strip("\"'")
+    if not text:
+        return ""
+    if not re.match(r"^https?://", text, re.I):
+        m = re.search(r"https?://[^\s<>\"']+", text, re.I)
+        if m:
+            text = m.group(0).rstrip(".,;:!?)]}\"'")
+    for _ in range(2):
+        if not re.match(r"^https?://", text, re.I):
+            break
+        p = urlparse(text)
+        host = (p.hostname or "").lower().rstrip(".")
+        is_google = bool(re.fullmatch(r"(?:[a-z0-9-]+\.)*google\.[a-z.]{2,10}", host))
+        if not is_google:
+            break
+        qs = parse_qs(p.query)
+        target = None
+        for key in ("q", "url", "u", "uddg"):
+            vals = qs.get(key)
+            if vals and re.match(r"^https?://", vals[0].strip(), re.I):
+                target = vals[0].strip()
+                break
+        if not target and (p.path or "").startswith("/amp/s/"):
+            rest = (p.path or "")[len("/amp/s/"):].lstrip("/")
+            if rest:
+                target = "https://" + rest + (f"?{p.query}" if p.query else "")
+        elif not target and (p.path or "").startswith("/amp/"):
+            rest = (p.path or "")[len("/amp/"):].lstrip("/")
+            if rest and "." in rest.split("/")[0]:
+                target = "https://" + rest + (f"?{p.query}" if p.query else "")
+        if not target:
+            break
+        text = target
+    return text
+
+
 def _normalise_and_validate(raw_url: str) -> tuple[str, str]:
-    value = (raw_url or "").strip().strip("\"'")
+    value = _unwrap_share_and_google_url(raw_url)
     if not value or len(value) > 2048:
         raise ValueError("Tautan kosong atau terlalu panjang.")
     if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", value) and not re.match(r"^https?://", value, re.I):
@@ -1147,8 +1192,16 @@ def _normalise_and_validate(raw_url: str) -> tuple[str, str]:
             platform = "snapchat"
         elif host == "dailymotion.com" or host.endswith(".dailymotion.com") or host == "dai.ly":
             platform = "dailymotion"
-        elif host == "linkedin.com" or host.endswith(".linkedin.com"):
+        elif host == "linkedin.com" or host.endswith(".linkedin.com") or host == "lnkd.in":
             platform = "linkedin"
+        elif host == "twitch.tv" or host.endswith(".twitch.tv"):
+            platform = "twitch"
+        elif host == "bsky.app" or host.endswith(".bsky.app"):
+            platform = "bluesky"
+        elif host == "bilibili.com" or host.endswith(".bilibili.com") or host == "b23.tv" or host == "bilibili.tv" or host.endswith(".bilibili.tv"):
+            platform = "bilibili"
+        elif host == "streamable.com" or host.endswith(".streamable.com"):
+            platform = "streamable"
     else:
         if SERVICE_ROLE == "youtube":
             raise ValueError("Server ini khusus YouTube. Platform lain ditangani server sosmed Petik.")
@@ -2296,6 +2349,314 @@ def _extract_info(url: str) -> dict:
         _cleanup_youtube_cookie_file()
 
 
+def _fallback_extractors_enabled() -> bool:
+    if os.getenv("PETIK_ENABLE_FALLBACK_EXTRACTORS", "1").strip().lower() in {"0", "false", "no", "off"}:
+        return False
+    if os.getenv("PYTEST_CURRENT_TEST") and os.getenv("PETIK_TEST_ALLOW_FALLBACK", "0").strip() != "1":
+        return False
+    return True
+
+
+def _extract_youtube_video_id(url: str) -> str | None:
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower().lstrip("www.")
+    path = parsed.path or ""
+    if host == "youtu.be":
+        cand = path.strip("/").split("/")[0]
+    else:
+        qs = parse_qs(parsed.query)
+        cand = (qs.get("v") or [""])[0]
+        if not cand:
+            m = re.search(r"/(?:shorts|embed|live|v)/([A-Za-z0-9_-]{11})", path)
+            if m:
+                cand = m.group(1)
+    return cand if re.fullmatch(r"[A-Za-z0-9_-]{11}", cand or "") else None
+
+
+def _try_youtube_innertube_ios_audio(url: str) -> dict | None:
+    """Fallback YouTube audio-only via Innertube IOS client (MIT-adapted from
+    taupik15/social-media-downloader). Useful when yt-dlp hits anti-bot login
+    walls; IOS often still serves unsigned audio/mp4 (itag 140) streams."""
+    if not _fallback_extractors_enabled():
+        return None
+    video_id = _extract_youtube_video_id(url)
+    if not video_id:
+        return None
+    payload = {
+        "videoId": video_id,
+        "contentCheckOk": True,
+        "racyCheckOk": True,
+        "context": {
+            "client": {
+                "clientName": "IOS",
+                "clientVersion": "20.10.4",
+                "deviceMake": "Apple",
+                "deviceModel": "iPhone16,2",
+                "osName": "iPhone",
+                "osVersion": "18.3.2.22D82",
+                "hl": "en",
+                "gl": "US",
+            }
+        },
+    }
+    headers = {
+        "User-Agent": "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+        "Content-Type": "application/json",
+    }
+    try:
+        resp = httpx.post(
+            "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+            json=payload,
+            headers=headers,
+            timeout=12.0,
+        )
+        if resp.status_code != 200:
+            return None
+        data = resp.json()
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    status = (data.get("playabilityStatus") or {}).get("status")
+    if status != "OK":
+        return None
+    streaming = data.get("streamingData") or {}
+    adaptive = streaming.get("adaptiveFormats") or []
+    formats = []
+    for item in adaptive:
+        if not isinstance(item, dict):
+            continue
+        media_url = str(item.get("url") or "").strip()
+        mime = str(item.get("mimeType") or "").lower()
+        if not media_url.startswith("https://") or not mime.startswith("audio/"):
+            continue
+        ext = "m4a" if "mp4" in mime else ("webm" if "webm" in mime else "m4a")
+        abr = round(float(item.get("bitrate") or 128000) / 1000.0, 1)
+        formats.append({
+            "format_id": str(item.get("itag") or "140"),
+            "url": media_url,
+            "ext": ext,
+            "vcodec": "none",
+            "acodec": "mp4a.40.2" if ext == "m4a" else "opus",
+            "abr": abr,
+            "tbr": abr,
+            "filesize": int(item["contentLength"]) if str(item.get("contentLength") or "").isdigit() else None,
+        })
+    if not formats:
+        return None
+    details = data.get("videoDetails") or {}
+    thumbs = (details.get("thumbnail") or {}).get("thumbnails") or []
+    thumb_url = thumbs[-1].get("url") if thumbs and isinstance(thumbs[-1], dict) else f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"
+    dur_raw = details.get("lengthSeconds")
+    duration = int(dur_raw) if str(dur_raw or "").isdigit() else None
+    return {
+        "id": video_id,
+        "title": str(details.get("title") or f"YouTube {video_id}"),
+        "uploader": str(details.get("author") or ""),
+        "duration": duration,
+        "thumbnail": thumb_url,
+        "webpage_url": url,
+        "formats": formats,
+        "_petik_youtube_client": "innertube_ios_audio",
+        "_petik_fallback": "innertube_ios_audio",
+    }
+
+
+def _try_vxtwitter_extract(url: str) -> dict | None:
+    """Fast X/Twitter fallback via api.vxtwitter.com / api.fxtwitter.com."""
+    if not _fallback_extractors_enabled():
+        return None
+    m = re.search(r"/(?:[^/]+/status|i/web/status)/(\d+)", urlparse(url).path or "")
+    if not m:
+        return None
+    tweet_id = m.group(1)
+    user_m = re.search(r"/([A-Za-z0-9_]{1,32})/status/\d+", urlparse(url).path or "")
+    user = user_m.group(1) if user_m else "i"
+    endpoints = [
+        f"https://api.vxtwitter.com/{user}/status/{tweet_id}",
+        f"https://api.fxtwitter.com/{user}/status/{tweet_id}",
+    ]
+    for ep in endpoints:
+        try:
+            resp = httpx.get(ep, headers={"User-Agent": "Petik/1.33"}, timeout=10.0, follow_redirects=True)
+            if resp.status_code != 200:
+                continue
+            data = resp.json()
+        except Exception:
+            continue
+        if not isinstance(data, dict):
+            continue
+        tweet = data.get("tweet") if isinstance(data.get("tweet"), dict) else data
+        media_list = tweet.get("media_extended") or (tweet.get("media") or {}).get("videos") or []
+        formats = []
+        thumb = None
+        for idx, item in enumerate(media_list):
+            if not isinstance(item, dict):
+                continue
+            murl = str(item.get("url") or "").strip()
+            mtype = str(item.get("type") or "").lower()
+            if not murl.startswith("https://"):
+                continue
+            if not thumb and item.get("thumbnail_url"):
+                thumb = str(item.get("thumbnail_url"))
+            if mtype in {"video", "gif"} or ".mp4" in murl.lower():
+                sz = item.get("size") if isinstance(item.get("size"), dict) else {}
+                formats.append({
+                    "format_id": f"vx-{idx}",
+                    "url": murl,
+                    "ext": "mp4",
+                    "vcodec": "avc1",
+                    "acodec": "mp4a",
+                    "width": sz.get("width") or item.get("width"),
+                    "height": sz.get("height") or item.get("height"),
+                })
+        if formats:
+            title = str(tweet.get("text") or f"X post {tweet_id}").strip().splitlines()[0][:120]
+            author = tweet.get("user_name") or (tweet.get("author") or {}).get("name") or user
+            return {
+                "id": tweet_id,
+                "title": title or f"X post {tweet_id}",
+                "uploader": str(author),
+                "thumbnail": thumb,
+                "webpage_url": url,
+                "formats": formats,
+                "_petik_fallback": "vxtwitter",
+            }
+    return None
+
+
+def _try_tikwm_extract(url: str) -> dict | None:
+    """Fast TikTok fallback via tikwm.com API (HD no-watermark + MP3 audio)."""
+    if not _fallback_extractors_enabled():
+        return None
+    try:
+        resp = httpx.get(
+            "https://www.tikwm.com/api/",
+            params={"url": url, "hd": "1"},
+            headers={"User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15"},
+            timeout=12.0,
+            follow_redirects=True,
+        )
+        if resp.status_code != 200:
+            return None
+        body = resp.json()
+    except Exception:
+        return None
+    if not isinstance(body, dict) or body.get("code") != 0 or not isinstance(body.get("data"), dict):
+        return None
+    d = body["data"]
+    formats = []
+    for fid, key, height in (("tikwm-hd", "hdplay", 1080), ("tikwm-sd", "play", 720)):
+        vurl = str(d.get(key) or "").strip()
+        if vurl.startswith("https://"):
+            formats.append({
+                "format_id": fid,
+                "url": vurl,
+                "ext": "mp4",
+                "vcodec": "avc1",
+                "acodec": "mp4a",
+                "height": height,
+            })
+    murl = str(d.get("music") or "").strip()
+    if murl.startswith("https://"):
+        formats.append({
+            "format_id": "tikwm-audio",
+            "url": murl,
+            "ext": "mp3",
+            "vcodec": "none",
+            "acodec": "mp3",
+            "abr": 128,
+        })
+    if not formats:
+        return None
+    author = d.get("author") if isinstance(d.get("author"), dict) else {}
+    return {
+        "id": str(d.get("id") or "tiktok"),
+        "title": str(d.get("title") or "TikTok video").strip()[:120] or "TikTok video",
+        "uploader": str(author.get("nickname") or author.get("unique_id") or ""),
+        "duration": int(d["duration"]) if str(d.get("duration") or "").isdigit() else None,
+        "thumbnail": str(d.get("cover") or d.get("origin_cover") or "") or None,
+        "webpage_url": url,
+        "formats": formats,
+        "_petik_fallback": "tikwm",
+    }
+
+
+def _try_dailymotion_extract(url: str) -> dict | None:
+    """Fast Dailymotion fallback via player metadata API (MIT-adapted from
+    Vette1123/social-media-downloader #115)."""
+    if not _fallback_extractors_enabled():
+        return None
+    p = urlparse(url)
+    host = (p.hostname or "").lower().lstrip("www.")
+    path = p.path or ""
+    vid = None
+    if host == "dai.ly":
+        cand = path.strip("/").split("/")[0]
+        if re.fullmatch(r"[A-Za-z0-9]+", cand or ""):
+            vid = cand
+    else:
+        m = re.search(r"/(?:video|embed/video)/([A-Za-z0-9]+)", path)
+        if m:
+            vid = m.group(1)
+    if not vid:
+        return None
+    try:
+        resp = httpx.get(
+            f"https://www.dailymotion.com/player/metadata/video/{vid}",
+            headers={"User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15"},
+            timeout=10.0,
+            follow_redirects=True,
+        )
+        if resp.status_code != 200:
+            return None
+        data = resp.json()
+    except Exception:
+        return None
+    if not isinstance(data, dict) or data.get("error"):
+        return None
+    qualities = data.get("qualities")
+    if not isinstance(qualities, dict):
+        return None
+    formats = []
+    for q_key, entries in qualities.items():
+        if not isinstance(entries, list):
+            continue
+        height = int(q_key) if str(q_key).isdigit() else None
+        for idx, item in enumerate(entries):
+            if not isinstance(item, dict):
+                continue
+            murl = str(item.get("url") or "").strip()
+            mtype = str(item.get("type") or "").lower()
+            if not murl.startswith("https://"):
+                continue
+            ext = "mp4" if "mp4" in mtype else ("m3u8" if "mpegurl" in mtype or ".m3u8" in murl.lower() else "mp4")
+            formats.append({
+                "format_id": f"dm-{q_key}-{idx}",
+                "url": murl,
+                "ext": ext,
+                "protocol": "m3u8_native" if ext == "m3u8" else "https",
+                "vcodec": "avc1",
+                "acodec": "mp4a",
+                "height": height,
+            })
+    if not formats:
+        return None
+    posters = data.get("posters") if isinstance(data.get("posters"), dict) else {}
+    thumb = next((str(v) for _, v in sorted(posters.items(), reverse=True) if isinstance(v, str) and v.startswith("https://")), None)
+    owner = data.get("owner") if isinstance(data.get("owner"), dict) else {}
+    return {
+        "id": vid,
+        "title": str(data.get("title") or f"Dailymotion {vid}").strip()[:120] or f"Dailymotion {vid}",
+        "uploader": str(owner.get("screenname") or owner.get("username") or ""),
+        "duration": int(data["duration"]) if str(data.get("duration") or "").isdigit() else None,
+        "thumbnail": thumb,
+        "webpage_url": url,
+        "formats": formats,
+        "_petik_fallback": "dailymotion_metadata",
+    }
+
+
 def _extract_info_impl(url: str) -> dict:
     platform = _normalise_and_validate(url)[1]
     if platform != "youtube":
@@ -2303,8 +2664,26 @@ def _extract_info_impl(url: str) -> dict:
             url = _resolve_safe_web_url(url)
         options = _yt_common_options(platform)
         options.update({"skip_download": True, "extract_flat": False})
-        with YoutubeDL(options) as ydl:
-            info = ydl.extract_info(url, download=False)
+        try:
+            with YoutubeDL(options) as ydl:
+                info = ydl.extract_info(url, download=False)
+        except Exception:
+            info = None
+            if platform == "twitter":
+                info = _try_vxtwitter_extract(url)
+            elif platform == "tiktok":
+                info = _try_tikwm_extract(url)
+            elif platform == "dailymotion":
+                info = _try_dailymotion_extract(url)
+            if not info:
+                raise
+        if not info:
+            if platform == "twitter":
+                info = _try_vxtwitter_extract(url)
+            elif platform == "tiktok":
+                info = _try_tikwm_extract(url)
+            elif platform == "dailymotion":
+                info = _try_dailymotion_extract(url)
         if not info:
             raise RuntimeError("Platform tidak mengembalikan informasi media.")
     else:
@@ -2368,6 +2747,12 @@ def _extract_info_impl(url: str) -> dict:
                 if is_rate_limited or index >= len(clients) - 1 or not _youtube_should_fallback(exc):
                     break
                 _youtube_fallback_pause()
+        if info is None and not any(item.endswith(":http_429") for item in failures):
+            ios_audio = _try_youtube_innertube_ios_audio(url)
+            if ios_audio is not None:
+                info = ios_audio
+                selected_client = "innertube_ios_audio"
+                _record_youtube_attempt("innertube_ios_audio", "success")
         if info is None:
             detail = str(last_exception)[:240] if last_exception else "YouTube tidak mengembalikan media yang dapat diunduh."
             _finish_youtube_diagnostics(
