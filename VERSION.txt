@@ -1,1 +1,1 @@
-Petik Universal API v1.33.6
+Petik Universal API v1.33.7

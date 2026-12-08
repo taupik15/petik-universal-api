@@ -48,7 +48,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from yt_dlp import YoutubeDL
 
-APP_VERSION = "1.33.6"
+APP_VERSION = "1.33.7"
 MAX_GALLERY_ITEMS = max(1, min(30, int(os.getenv("MAX_GALLERY_ITEMS", "20"))))
 MAX_GALLERY_SOURCE_ITEMS = MAX_GALLERY_ITEMS * 2  # Mixed carousels can contain video entries between photos.
 MAX_GALLERY_FILE_BYTES = int(os.getenv("MAX_GALLERY_FILE_MB", "20")) * 1024 * 1024
@@ -2747,50 +2747,327 @@ def _try_dailymotion_extract(url: str) -> dict | None:
     }
 
 
-def _parse_web_html_media(page_html: str, base_url: str) -> dict | None:
-    """Extract direct public video/audio URLs from HTML (<video>, <source>, og:video, .mp4/.m3u8)."""
-    if not page_html:
+_WEB_IFRAME_DENY_TOKENS = (
+    "googlesyndication", "doubleclick", "googleadservices", "googletagmanager",
+    "googletagservices", "facebook.com/plugins", "platform.twitter", "disqus.com",
+    "recaptcha", "hcaptcha", "challenges.cloudflare", "turnstile", "histats",
+    "popads", "propellerads", "exoclick", "juicyads", "adsterra", "mgid.com",
+    "taboola", "outbrain", "chatango", "tawk.to", "crisp.chat", "gravatar.com",
+    "ads.", "/ads/", "/banner", "adserver", "clickadu", "hilltopads", "a-ads.com",
+    "coinzilla", "plugrush", "trafficjunky", "yandex.ru/metrika", "mc.yandex",
+)
+
+_WEB_IFRAME_VIDEO_HINTS = (
+    "embed", "player", "stream", "video", "watch", "play", "mirror", "desustream",
+    "blogger.com/video", "youtube.com/embed", "youtu.be", "vimeo.com", "dailymotion.com",
+    "yourupload", "mp4upload", "filemoon", "streamwish", "vidhide", "ok.ru", "pixeldrain",
+    "drive.google.com", "sibnet", "sendvid", "dood", "mixdrop", "streamtape", "voe.",
+    "vidmoly", "krakenfiles", "acefile", "filed", "hls", "mp4", "cdn",
+)
+
+_WEB_DIRECT_MEDIA_EXT_RE = re.compile(r"\.(?:mp4|m3u8|webm|m4v|m4a|mp3)(?:$|[?#])", re.I)
+
+_WEB_KNOWN_MIRROR_HOST_RE = re.compile(
+    r"^https?://(?:www\.)?(?:"
+    r"pixeldrain\.com/(?:u|api/file)/[A-Za-z0-9_-]+"
+    r"|gofile\.io/d/[A-Za-z0-9_-]+"
+    r"|mp4upload\.com/(?:embed-)?[A-Za-z0-9_-]+"
+    r"|yourupload\.com/(?:watch|embed)/[A-Za-z0-9_-]+"
+    r"|streamtape\.com/[ev]/[A-Za-z0-9_-]+"
+    r"|dailymotion\.com/(?:video|embed/video)/[A-Za-z0-9_-]+"
+    r"|vimeo\.com/(?:video/)?\d+"
+    r"|ok\.ru/(?:video|videoembed)/\d+"
+    r"|drive\.google\.com/file/d/[A-Za-z0-9_-]+"
+    r")",
+    re.I,
+)
+
+_WEB_GENERIC_TITLES = {
+    "", "player", "video player", "embed", "video", "watch", "stream", "web video",
+    "blogger", "video.g", "jwplayer", "plyr",
+}
+
+_BLOGGER_ITAG_HEIGHT = {
+    18: 360,
+    22: 720,
+    37: 1080,
+    59: 480,
+    78: 480,
+}
+
+
+def _decode_web_js_url(raw: str) -> str:
+    """Clean HTML entities and JS string escapes inside embedded media URLs."""
+    text = html_lib.unescape(str(raw or "")).strip()
+    if not text:
+        return ""
+    text = (
+        text.replace("\\/", "/")
+        .replace("\\u0026", "&")
+        .replace("\\u002f", "/")
+        .replace("\\u002F", "/")
+        .replace("\\u003d", "=")
+        .replace("\\u003D", "=")
+        .replace("\\u003f", "?")
+        .replace("\\u003F", "?")
+        .replace("\\x26", "&")
+        .replace("\\x3d", "=")
+        .replace("\\x2f", "/")
+    )
+    return text.strip().strip("\"'")
+
+
+def _unpack_dean_edwards(text: str) -> str:
+    """Safely unpack Dean Edwards p,a,c,k,e,d JS blocks in pure Python (no eval)."""
+    if not text or "eval(function(p,a,c,k,e," not in text:
+        return ""
+    alphabet = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+    def _to_base(num: int, radix: int) -> str:
+        if radix < 2 or radix > len(alphabet):
+            return str(num)
+        if num == 0:
+            return "0"
+        out = []
+        n = num
+        while n > 0:
+            n, rem = divmod(n, radix)
+            out.append(alphabet[rem])
+        return "".join(reversed(out))
+
+    pattern = re.compile(
+        r"eval\(function\(p,a,c,k,e,[dr]\)\{.*?\}\(\s*'((?:\\'|[^'])*)'\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*'((?:\\'|[^'])*)'\.split\('\|'\)",
+        re.S,
+    )
+    unpacked_chunks: list[str] = []
+    for idx, m in enumerate(pattern.finditer(text)):
+        if idx >= 6:
+            break
+        payload = m.group(1).replace("\\'", "'").replace("\\\\", "\\")
+        try:
+            radix = int(m.group(2))
+            count = int(m.group(3))
+        except ValueError:
+            continue
+        if count <= 0 or count > 8192 or len(payload) > 400_000:
+            continue
+        symtab = m.group(4).split("|")
+        lookup: dict[str, str] = {}
+        for i in range(min(count, len(symtab))):
+            word = symtab[i]
+            if word:
+                lookup[_to_base(i, radix)] = word
+        if not lookup:
+            continue
+        unpacked = re.sub(r"\b[0-9A-Za-z]+\b", lambda tok: lookup.get(tok.group(0), tok.group(0)), payload)
+        unpacked_chunks.append(unpacked)
+    return "\n".join(unpacked_chunks)
+
+
+def _is_cloudflare_challenge_response(status: int, headers: dict, body_text: str) -> bool:
+    """Detect Cloudflare anti-bot/Turnstile challenge pages without attempting bypass."""
+    lower_headers = {str(k).lower(): str(v).lower() for k, v in (headers or {}).items()}
+    if "challenge" in lower_headers.get("cf-mitigated", ""):
+        return True
+    if status in {403, 503}:
+        sample = (body_text or "")[:12000].lower()
+        if ("just a moment" in sample and ("cf_chl_opt" in sample or "cloudflare" in sample)) or (
+            "challenges.cloudflare.com/turnstile" in sample
+        ):
+            return True
+    return False
+
+
+def _fetch_public_web_html(
+    url: str,
+    *,
+    referer: str | None = None,
+    max_bytes: int = 1_500_000,
+    timeout: int = 12,
+    raise_on_cloudflare: bool = False,
+) -> tuple[str, str, str] | None:
+    """SSRF-safe HTML/media fetcher using curl_cffi Chrome TLS when available, else urllib.
+
+    Returns (kind, payload, final_url) where kind is 'html' or 'media'.
+    Every redirect hop is validated against _assert_public_host_dns().
+    """
+    _assert_public_host_dns(url)
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7",
+    }
+    if referer and referer.startswith(("http://", "https://")):
+        headers["Referer"] = referer
+
+    if HAS_CURL_CFFI and curl_requests is not None:
+        try:
+            with curl_requests.Session(impersonate="chrome") as session:
+                current = url
+                for _ in range(6):
+                    _assert_public_host_dns(current)
+                    resp = session.get(current, headers=headers, timeout=timeout, allow_redirects=False)
+                    status = int(getattr(resp, "status_code", 0) or 0)
+                    resp_headers = dict(getattr(resp, "headers", None) or {})
+                    if status in {301, 302, 303, 307, 308}:
+                        loc = resp_headers.get("location") or resp_headers.get("Location")
+                        if not loc:
+                            break
+                        current = urljoin(current, str(loc))
+                        _assert_public_host_dns(current)
+                        continue
+                    ctype = str(resp_headers.get("content-type") or resp_headers.get("Content-Type") or "").lower()
+                    raw = bytes(getattr(resp, "content", b"") or b"")[:max_bytes]
+                    if any(tok in ctype for tok in ("video/", "audio/", "mpegurl")):
+                        return ("media", current, current)
+                    text = raw.decode("utf-8", errors="ignore")
+                    if _is_cloudflare_challenge_response(status, resp_headers, text):
+                        if raise_on_cloudflare:
+                            raise RuntimeError("Cloudflare anti-bot challenge detected (HTTP 403)")
+                        return None
+                    if status >= 400:
+                        break
+                    if ctype and not any(tok in ctype for tok in ("html", "text", "json", "javascript", "xml")):
+                        return None
+                    return ("html", text, current)
+        except ValueError:
+            raise
+        except RuntimeError:
+            if raise_on_cloudflare:
+                raise
+            return None
+        except Exception:
+            pass
+
+    try:
+        safe_url = _resolve_safe_web_url(url)
+        opener = urllib.request.build_opener(_SafeWebRedirectHandler())
+        req = urllib.request.Request(safe_url, headers=headers)
+        with opener.open(req, timeout=timeout) as resp:
+            ctype = (resp.headers.get("Content-Type") or "").lower()
+            final_url = resp.geturl() or safe_url
+            _assert_public_host_dns(final_url)
+            if any(tok in ctype for tok in ("video/", "audio/", "mpegurl")):
+                return ("media", final_url, final_url)
+            if ctype and not any(tok in ctype for tok in ("html", "text", "json", "javascript", "xml")):
+                return None
+            raw = resp.read(max_bytes)
+            text = raw.decode("utf-8", errors="ignore")
+            return ("html", text, final_url)
+    except urllib.error.HTTPError as exc:
+        try:
+            err_headers = dict(exc.headers.items()) if exc.headers else {}
+            err_body = exc.read(16000).decode("utf-8", errors="ignore")
+            if _is_cloudflare_challenge_response(int(exc.code or 0), err_headers, err_body) and raise_on_cloudflare:
+                raise RuntimeError("Cloudflare anti-bot challenge detected (HTTP 403)") from exc
+        finally:
+            try:
+                exc.close()
+            except Exception:
+                pass
         return None
+    except ValueError:
+        raise
+    except Exception:
+        return None
+
+
+def _extract_web_page_meta(page_html: str, base_url: str) -> tuple[str, str | None]:
+    """Extract clean page title and thumbnail URL from HTML metadata."""
     title_match = (
         re.search(r'<meta[^>]+(?:property|name)=["\'](?:og:title|twitter:title)["\'][^>]+content=["\']([^"\']+)["\']', page_html, re.I)
+        or re.search(r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+(?:property|name)=["\'](?:og:title|twitter:title)["\']', page_html, re.I)
         or re.search(r'<title[^>]*>([^<]+)</title>', page_html, re.I)
     )
-    thumb_match = re.search(
-        r'<meta[^>]+(?:property|name)=["\'](?:og:image|twitter:image)["\'][^>]+content=["\']([^"\']+)["\']',
-        page_html, re.I,
+    thumb_match = (
+        re.search(r'<meta[^>]+(?:property|name)=["\'](?:og:image|twitter:image)["\'][^>]+content=["\']([^"\']+)["\']', page_html, re.I)
+        or re.search(r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+(?:property|name)=["\'](?:og:image|twitter:image)["\']', page_html, re.I)
     )
     title = html_lib.unescape(title_match.group(1)).strip()[:160] if title_match else (urlparse(base_url).hostname or "Web Video")
     thumbnail = urljoin(base_url, html_lib.unescape(thumb_match.group(1)).strip()) if thumb_match else None
+    return title, thumbnail
 
-    raw_candidates: list[str] = []
+
+def _infer_web_height(url_or_hint: str, itag: int | None = None) -> int | None:
+    if itag and itag in _BLOGGER_ITAG_HEIGHT:
+        return _BLOGGER_ITAG_HEIGHT[itag]
+    m = re.search(r"(?:^|[^0-9])(2160|1440|1080|720|480|360)p?(?:[^0-9]|$)", str(url_or_hint or ""), re.I)
+    if m:
+        try:
+            return int(m.group(1))
+        except ValueError:
+            return None
+    return None
+
+
+def _parse_web_html_media(page_html: str, base_url: str, *, referer: str | None = None) -> dict | None:
+    """Extract direct public video/audio URLs from HTML (<video>, <source>, og:video,
+    JSON-LD VideoObject, Blogger VIDEO_CONFIG, JS player configs, packed JS, .mp4/.m3u8)."""
+    if not page_html:
+        return None
+    title, thumbnail = _extract_web_page_meta(page_html, base_url)
+    unpacked_js = _unpack_dean_edwards(page_html)
+    scan_text = f"{page_html}\n{unpacked_js}" if unpacked_js else page_html
+
+    raw_candidates: list[tuple[str, int | None]] = []
     # 1. OpenGraph / Twitter direct video meta tags
     for m in re.finditer(
         r'<meta[^>]+(?:property|name)=["\'](?:og:video(?::url|:secure_url)?|twitter:player:stream)["\'][^>]+content=["\']([^"\']+)["\']',
         page_html, re.I,
     ):
-        raw_candidates.append(html_lib.unescape(m.group(1)).strip())
-    # 2. <video src="..."> and <source src="...">
-    for m in re.finditer(r'<(?:video|source)\b[^>]+src=["\']([^"\']+)["\']', page_html, re.I):
-        raw_candidates.append(html_lib.unescape(m.group(1)).strip())
-    # 3. Direct media URLs in HTML/inline scripts (.mp4, .m3u8, .webm, .m4a, .mp3)
-    for m in re.finditer(r'(https?://[^\s"\'<>\\]+?\.(?:mp4|m3u8|webm|m4a|mp3)(?:\?[^\s"\'<>\\]*)?)', page_html, re.I):
-        raw_candidates.append(html_lib.unescape(m.group(1)).replace("\\/", "/").strip())
+        raw_candidates.append((_decode_web_js_url(m.group(1)), None))
+    # 2. JSON-LD VideoObject contentUrl
+    for m in re.finditer(r'"contentUrl"\s*:\s*"((?:https?:|\\?/|//)[^"]+)"', scan_text, re.I):
+        raw_candidates.append((_decode_web_js_url(m.group(1)), None))
+    # 3. <video src/data-src> and <source src/data-src>
+    for m in re.finditer(r'<(?:video|source)\b[^>]+(?:src|data-src)=["\']([^"\']+)["\']', scan_text, re.I):
+        raw_candidates.append((_decode_web_js_url(m.group(1)), None))
+    # 4. Blogger / GoogleVideo VIDEO_CONFIG streams
+    for m in re.finditer(r'"play_url"\s*:\s*"((?:https?:\\?/\\?/)[^"]+)"(?:[^{}]{0,120}?"format_id"\s*:\s*(\d+))?', scan_text, re.I):
+        itag = int(m.group(2)) if m.group(2) and m.group(2).isdigit() else None
+        raw_candidates.append((_decode_web_js_url(m.group(1)), _infer_web_height(m.group(1), itag)))
+    # 5. JS player configs (JWPlayer / Video.js / Plyr / Artplayer / Clappr)
+    for m in re.finditer(
+        r'(?:["\']?(?:file|src|hls|dash|mp4|stream|video_url|videoUrl|source)["\']?\s*[:=]\s*["\'])((?:https?:\\?/\\?/|//)[^"\'<>\\]+?)["\']',
+        scan_text, re.I,
+    ):
+        cand = _decode_web_js_url(m.group(1))
+        low = cand.lower()
+        if any(tok in low for tok in (".mp4", ".m3u8", ".webm", ".m4a", ".mp3", "videoplayback", "mime=video", "/hls/", "/stream/", "master.txt")):
+            raw_candidates.append((cand, _infer_web_height(cand)))
+    # 6. Direct media URLs in HTML/JSON/inline scripts (.mp4, .m3u8, .webm, .m4a, .mp3)
+    for m in re.finditer(r'(https?:\\?/\\?/[^\s"\'<>\\]+?\.(?:mp4|m3u8|webm|m4a|mp3)(?:\?[^\s"\'<>\\]*)?)', scan_text, re.I):
+        cand = _decode_web_js_url(m.group(1))
+        raw_candidates.append((cand, _infer_web_height(cand)))
+    # 7. Base64-encoded direct media URLs in atob("...")
+    for m in re.finditer(r'atob\(\s*["\']([A-Za-z0-9+/=_-]{16,1024})["\']\s*\)', scan_text):
+        try:
+            padded = m.group(1) + "=" * (-len(m.group(1)) % 4)
+            decoded = base64.b64decode(padded).decode("utf-8", errors="ignore").strip()
+            if decoded.startswith(("http://", "https://")) and _WEB_DIRECT_MEDIA_EXT_RE.search(decoded):
+                raw_candidates.append((_decode_web_js_url(decoded), _infer_web_height(decoded)))
+        except Exception:
+            continue
 
+    effective_referer = referer or base_url
     seen: set[str] = set()
     formats: list[dict] = []
-    for raw in raw_candidates:
+    for raw, height_hint in raw_candidates:
         if not raw or raw.startswith(("blob:", "data:", "javascript:")):
             continue
         resolved = urljoin(base_url, raw)
         if not resolved.startswith(("http://", "https://")) or resolved in seen:
             continue
+        parsed_res = urlparse(resolved)
+        path_lower = (parsed_res.path or "").lower()
+        if path_lower.endswith((".jpg", ".jpeg", ".png", ".webp", ".gif", ".svg", ".css", ".js", ".woff", ".woff2", ".vtt", ".srt")):
+            continue
         seen.add(resolved)
-        path_lower = urlparse(resolved).path.lower()
         ext = "mp4"
         protocol = "https" if resolved.startswith("https://") else "http"
         vcodec = "unknown"
         acodec = "unknown"
-        if path_lower.endswith(".m3u8") or ".m3u8" in path_lower:
+        if path_lower.endswith(".m3u8") or ".m3u8" in path_lower or "m3u8" in (parsed_res.query or "").lower():
             ext = "mp4"
             protocol = "m3u8_native"
         elif path_lower.endswith(".webm"):
@@ -2801,15 +3078,18 @@ def _parse_web_html_media(page_html: str, base_url: str) -> dict | None:
         elif path_lower.endswith(".mp3"):
             ext = "mp3"
             vcodec = "none"
-        formats.append({
+        fmt_entry: dict = {
             "format_id": f"web-{len(formats) + 1}",
             "url": resolved,
             "ext": ext,
             "protocol": protocol,
             "vcodec": vcodec,
             "acodec": acodec,
-            "http_headers": {"Referer": base_url},
-        })
+            "http_headers": {"Referer": effective_referer},
+        }
+        if height_hint and 144 <= height_hint <= 2160:
+            fmt_entry["height"] = height_hint
+        formats.append(fmt_entry)
         if len(formats) >= 8:
             break
 
@@ -2825,49 +3105,288 @@ def _parse_web_html_media(page_html: str, base_url: str) -> dict | None:
         "url": primary["url"],
         "ext": primary["ext"],
         "formats": formats,
-        "http_headers": {"Referer": base_url},
+        "http_headers": {"Referer": effective_referer},
         "webpage_url": base_url,
         "_petik_fallback": "web_html_scanner",
     }
 
 
-def _try_web_html_extract(url: str) -> dict | None:
-    """Lightweight SSRF-safe HTML media fallback when yt-dlp cannot extract a generic web page."""
-    try:
-        safe_url = _resolve_safe_web_url(url)
-        opener = urllib.request.build_opener(_SafeWebRedirectHandler())
-        req = urllib.request.Request(
-            safe_url,
-            headers={
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
-                "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
-            },
-        )
-        with opener.open(req, timeout=10) as resp:
-            ctype = (resp.headers.get("Content-Type") or "").lower()
-            if "html" not in ctype and "text" not in ctype and ctype:
-                return None
-            raw = resp.read(1_500_000)
-            final_url = resp.geturl() or safe_url
-            _assert_public_host_dns(final_url)
-        page_html = raw.decode("utf-8", errors="ignore")
-        info = _parse_web_html_media(page_html, final_url)
-        if not info:
-            return None
-        # Validate every discovered media URL points to a public host before returning.
-        valid_formats = []
-        for fmt in info.get("formats") or []:
+def _extract_web_iframe_candidates(page_html: str, base_url: str) -> list[str]:
+    """Discover likely video player iframe URLs from HTML, JSON-LD, and Base64 embeds."""
+    if not page_html:
+        return []
+    scored: list[tuple[int, int, str]] = []
+    seen: set[str] = set()
+
+    def _add(raw_url: str, bonus: int = 0) -> None:
+        cleaned = _decode_web_js_url(raw_url)
+        if not cleaned or cleaned.startswith(("about:", "javascript:", "data:", "blob:", "#")):
+            return
+        resolved = urljoin(base_url, cleaned)
+        if not resolved.startswith(("http://", "https://")) or resolved == base_url or resolved in seen:
+            return
+        low = resolved.lower()
+        if any(tok in low for tok in _WEB_IFRAME_DENY_TOKENS):
+            return
+        score = bonus
+        for hint in _WEB_IFRAME_VIDEO_HINTS:
+            if hint in low:
+                score += 10
+        seen.add(resolved)
+        scored.append((-score, len(scored), resolved))
+
+    # 1. Standard & lazy-loaded <iframe> tags
+    for m in re.finditer(r"<iframe\b([^>]*)>", page_html, re.I | re.S):
+        attrs = m.group(1) or ""
+        has_fs = bool(re.search(r"\ballowfullscreen\b", attrs, re.I))
+        bonus = 15 if has_fs else 5
+        for attr_m in re.finditer(r'\b(?:src|data-src|data-lazy-src|data-litespeed-src|data-original)\s*=\s*["\']([^"\']+)["\']', attrs, re.I):
+            _add(attr_m.group(1), bonus=bonus)
+
+    # 2. JSON-LD embedUrl and twitter:player meta
+    for m in re.finditer(r'"embedUrl"\s*:\s*"((?:https?:|\\?/|//)[^"]+)"', page_html, re.I):
+        _add(m.group(1), bonus=12)
+    for m in re.finditer(r'<meta[^>]+(?:property|name)=["\']twitter:player["\'][^>]+content=["\']([^"\']+)["\']', page_html, re.I):
+        _add(m.group(1), bonus=12)
+
+    # 3. Base64-encoded <iframe src="..."> in data-* attributes, <option value>, or atob()
+    b64_patterns = (
+        r'\b(?:data-content|data-em|data-video|data-embed|data-iframe)\s*=\s*["\']([A-Za-z0-9+/=_-]{20,2048})["\']',
+        r'<option\b[^>]+value=["\']([A-Za-z0-9+/=_-]{24,2048})["\']',
+        r'atob\(\s*["\']([A-Za-z0-9+/=_-]{20,2048})["\']\s*\)',
+    )
+    for pat in b64_patterns:
+        for idx, m in enumerate(re.finditer(pat, page_html, re.I)):
+            if idx >= 12:
+                break
             try:
-                _assert_public_host_dns(fmt["url"])
-                valid_formats.append(fmt)
+                raw_b64 = m.group(1)
+                padded = raw_b64 + "=" * (-len(raw_b64) % 4)
+                decoded = base64.b64decode(padded).decode("utf-8", errors="ignore").strip()
             except Exception:
                 continue
-        if not valid_formats:
-            return None
+            if "<iframe" in decoded.lower():
+                for sm in re.finditer(r'\bsrc\s*=\s*["\']([^"\']+)["\']', decoded, re.I):
+                    _add(sm.group(1), bonus=18)
+            elif decoded.startswith(("http://", "https://")):
+                _add(decoded, bonus=10)
+
+    scored.sort()
+    return [item[2] for item in scored[:4]]
+
+
+def _extract_web_direct_host_links(page_html: str, base_url: str) -> list[str]:
+    """Last-resort <a href> scanner for direct media files or known yt-dlp-supported hosts."""
+    if not page_html:
+        return []
+    scored: list[tuple[int, int, str]] = []
+    seen: set[str] = set()
+    for m in re.finditer(r'<a\b[^>]+href=["\']([^"\']+)["\']', page_html, re.I):
+        cleaned = _decode_web_js_url(m.group(1))
+        if not cleaned or cleaned.startswith(("#", "javascript:", "mailto:", "tel:")):
+            continue
+        resolved = urljoin(base_url, cleaned)
+        if not resolved.startswith(("http://", "https://")) or resolved in seen:
+            continue
+        if _WEB_DIRECT_MEDIA_EXT_RE.search(resolved):
+            seen.add(resolved)
+            scored.append((0, len(scored), resolved))
+        elif _WEB_KNOWN_MIRROR_HOST_RE.match(resolved):
+            seen.add(resolved)
+            priority = 1 if "pixeldrain.com" in resolved.lower() else 2
+            scored.append((priority, len(scored), resolved))
+    scored.sort()
+    return [item[2] for item in scored[:2]]
+
+
+def _validate_web_info_formats(info: dict | None) -> dict | None:
+    """Filter discovered formats to verified public-DNS URLs (strict SSRF guard)."""
+    if not isinstance(info, dict):
+        return None
+    raw_formats = info.get("formats") or []
+    valid_formats = []
+    for fmt in raw_formats:
+        if not isinstance(fmt, dict) or not isinstance(fmt.get("url"), str):
+            continue
+        try:
+            _assert_public_host_dns(fmt["url"])
+            valid_formats.append(fmt)
+        except Exception:
+            continue
+    if valid_formats:
         info["formats"] = valid_formats
         info["url"] = valid_formats[0]["url"]
-        info["ext"] = valid_formats[0]["ext"]
+        if valid_formats[0].get("ext"):
+            info["ext"] = valid_formats[0]["ext"]
         return info
+    direct_url = info.get("url")
+    if isinstance(direct_url, str) and direct_url.startswith(("http://", "https://")):
+        try:
+            _assert_public_host_dns(direct_url)
+            return info
+        except Exception:
+            return None
+    return None
+
+
+def _merge_outer_web_meta(info: dict, outer_title: str, outer_thumb: str | None, outer_url: str, fallback_tag: str) -> dict:
+    """Keep the outer page's human-readable title/thumbnail when an iframe has a generic one."""
+    inner_title = str(info.get("title") or "").strip()
+    inner_host = (urlparse(str(info.get("webpage_url") or "")).hostname or "").lower()
+    if outer_title and (inner_title.lower() in _WEB_GENERIC_TITLES or inner_title.lower() == inner_host or len(inner_title) < 4):
+        info["title"] = outer_title
+    if outer_thumb and not info.get("thumbnail"):
+        info["thumbnail"] = outer_thumb
+    info.setdefault("webpage_url", outer_url)
+    info["_petik_fallback"] = fallback_tag
+    return info
+
+
+def _build_direct_web_media_info(media_url: str, outer_title: str, outer_thumb: str | None, referer: str, fallback_tag: str) -> dict:
+    path_lower = (urlparse(media_url).path or "").lower()
+    ext = "mp4"
+    protocol = "https" if media_url.startswith("https://") else "http"
+    if path_lower.endswith(".m3u8") or ".m3u8" in path_lower:
+        protocol = "m3u8_native"
+    elif path_lower.endswith(".webm"):
+        ext = "webm"
+    slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", urlparse(media_url).path.strip("/")[-40:] or "web-video").strip("-") or "web-video"
+    return {
+        "id": slug,
+        "title": outer_title or (urlparse(media_url).hostname or "Web Video"),
+        "uploader": urlparse(referer or media_url).hostname or "",
+        "thumbnail": outer_thumb,
+        "url": media_url,
+        "ext": ext,
+        "formats": [{
+            "format_id": "web-1",
+            "url": media_url,
+            "ext": ext,
+            "protocol": protocol,
+            "vcodec": "unknown",
+            "acodec": "unknown",
+            "http_headers": {"Referer": referer},
+        }],
+        "http_headers": {"Referer": referer},
+        "webpage_url": referer or media_url,
+        "_petik_fallback": fallback_tag,
+    }
+
+
+def _try_ytdlp_embed_extract(embed_url: str, referer: str) -> dict | None:
+    """Delegate a discovered public iframe or mirror URL to yt-dlp with Referer."""
+    try:
+        _assert_public_host_dns(embed_url)
+        opts = _yt_common_options("web")
+        opts.update({"skip_download": True, "extract_flat": False, "socket_timeout": 15})
+        if referer and referer.startswith(("http://", "https://")):
+            opts["http_headers"] = {"Referer": referer}
+        with YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(embed_url, download=False)
+        if not isinstance(info, dict):
+            return None
+        if info.get("_type") == "playlist":
+            entries = [e for e in (info.get("entries") or []) if isinstance(e, dict)]
+            info = entries[0] if entries else None
+        if not info:
+            return None
+        if referer and not (info.get("http_headers") or {}).get("Referer"):
+            hdrs = dict(info.get("http_headers") or {})
+            hdrs["Referer"] = referer
+            info["http_headers"] = hdrs
+        return _validate_web_info_formats(info)
+    except Exception:
+        return None
+
+
+def _try_web_html_extract(url: str) -> dict | None:
+    """SSRF-safe HTML & embedded iframe/JS-player resolver when yt-dlp cannot extract a web page."""
+    try:
+        fetched = _fetch_public_web_html(url, raise_on_cloudflare=True)
+        if not fetched:
+            return None
+        kind, payload, final_url = fetched
+        if kind == "media":
+            return _validate_web_info_formats(
+                _build_direct_web_media_info(payload, urlparse(final_url).hostname or "Web Video", None, final_url, "web_direct_media")
+            )
+
+        page_html = payload
+        outer_title, outer_thumb = _extract_web_page_meta(page_html, final_url)
+
+        # Stage 1: direct media tags / JSON-LD / JS player configs / packed JS on main page
+        direct_info = _validate_web_info_formats(_parse_web_html_media(page_html, final_url))
+        if direct_info:
+            return direct_info
+
+        # Stage 2: follow embedded <iframe> players (BFS, max depth 2, max 6 fetches)
+        visited: set[str] = {final_url}
+        queue: deque[tuple[str, str, int]] = deque()
+        for iframe_url in _extract_web_iframe_candidates(page_html, final_url):
+            if iframe_url not in visited:
+                visited.add(iframe_url)
+                queue.append((iframe_url, final_url, 1))
+
+        fetches_used = 0
+        while queue and fetches_used < 6:
+            iframe_url, parent_url, depth = queue.popleft()
+            try:
+                _assert_public_host_dns(iframe_url)
+            except Exception:
+                continue
+
+            if _WEB_DIRECT_MEDIA_EXT_RE.search(iframe_url):
+                info = _build_direct_web_media_info(iframe_url, outer_title, outer_thumb, parent_url, "web_iframe_direct")
+                valid = _validate_web_info_formats(info)
+                if valid:
+                    return valid
+
+            fetches_used += 1
+            iframe_fetched = _fetch_public_web_html(iframe_url, referer=parent_url, timeout=10)
+            if iframe_fetched:
+                ikind, ipayload, ifinal = iframe_fetched
+                if ikind == "media":
+                    info = _build_direct_web_media_info(ipayload, outer_title, outer_thumb, parent_url, "web_iframe_media")
+                    valid = _validate_web_info_formats(info)
+                    if valid:
+                        return valid
+                else:
+                    parsed_iframe = _validate_web_info_formats(
+                        _parse_web_html_media(ipayload, ifinal, referer=ifinal)
+                    )
+                    if parsed_iframe:
+                        return _merge_outer_web_meta(parsed_iframe, outer_title, outer_thumb, final_url, "web_iframe_scanner")
+                    if depth < 2:
+                        for nested in _extract_web_iframe_candidates(ipayload, ifinal):
+                            if nested not in visited:
+                                visited.add(nested)
+                                queue.append((nested, ifinal, depth + 1))
+
+            # Delegate this iframe URL directly to yt-dlp (handles Blogger, Vimeo, Dailymotion, Mp4upload, etc.)
+            ytdlp_info = _try_ytdlp_embed_extract(iframe_url, parent_url)
+            if ytdlp_info:
+                return _merge_outer_web_meta(ytdlp_info, outer_title, outer_thumb, final_url, "web_iframe_ytdlp")
+
+        # Stage 3: last-resort known public mirror / direct media links (<a href>) on page
+        for link_url in _extract_web_direct_host_links(page_html, final_url):
+            try:
+                _assert_public_host_dns(link_url)
+            except Exception:
+                continue
+            if _WEB_DIRECT_MEDIA_EXT_RE.search(link_url):
+                info = _build_direct_web_media_info(link_url, outer_title, outer_thumb, final_url, "web_mirror_direct")
+                valid = _validate_web_info_formats(info)
+                if valid:
+                    return valid
+            mirror_info = _try_ytdlp_embed_extract(link_url, final_url)
+            if mirror_info:
+                return _merge_outer_web_meta(mirror_info, outer_title, outer_thumb, final_url, "web_mirror_ytdlp")
+
+        return None
+    except RuntimeError as exc:
+        if "cloudflare" in str(exc).lower():
+            raise
+        return None
     except Exception:
         return None
 
@@ -6573,7 +7092,15 @@ def _download_media_impl(url: str, mode: str, quality: str, reuse_info: dict | N
                 if reuse_attempt:
                     info = ydl.process_ie_result(_prepare_reuse_info(reuse_info), download=True)
                 else:
-                    info = ydl.extract_info(url, download=True)
+                    try:
+                        info = ydl.extract_info(url, download=True)
+                    except Exception:
+                        if platform != "web":
+                            raise
+                        web_fallback = _try_web_html_extract(url)
+                        if not web_fallback:
+                            raise
+                        info = ydl.process_ie_result(_prepare_reuse_info(web_fallback), download=True)
                 if not info:
                     raise RuntimeError("Platform tidak mengembalikan media.")
                 if info.get("_type") == "playlist":
@@ -7318,6 +7845,11 @@ def _preview_source(url: str) -> tuple[str, dict]:
     if not media_url:
         raise RuntimeError("Sumber tidak menyediakan stream video langsung untuk pratinjau.")
     headers = {str(k): str(v) for k, v in (info.get("http_headers") or {}).items()}
+    for fmt in _media_formats(info):
+        if fmt.get("url") == media_url and isinstance(fmt.get("http_headers"), dict):
+            for k, v in fmt["http_headers"].items():
+                headers[str(k)] = str(v)
+            break
     headers.setdefault("User-Agent", "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Version/17.0 Mobile/15E148 Safari/604.1")
     with state_lock:
         preview_cache[url] = (media_url, headers, now + 240)
