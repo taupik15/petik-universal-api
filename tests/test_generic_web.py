@@ -26,7 +26,7 @@ class GenericWebTests(unittest.TestCase):
         api.SERVICE_ROLE = self._orig_role
 
     def test_version_and_services(self):
-        self.assertEqual(api.APP_VERSION, "1.33.5")
+        self.assertEqual(api.APP_VERSION, "1.33.6")
         self.assertIn("web", api.ALL_SERVICES)
 
     def test_public_web_url_accepted_on_social_and_all(self):
@@ -235,6 +235,24 @@ class GenericWebTests(unittest.TestCase):
             api.YoutubeDL = orig_ydl
             api._resolve_safe_web_url = orig_res
             api._extract_audio_from_remote_web_url = orig_ext
+
+    def test_web_html_media_scanner_extracts_video_and_hls(self):
+        sample_html = """
+        <html><head>
+          <title>Anime Episode 1</title>
+          <meta property="og:image" content="https://cdn.anime.example/thumb.jpg">
+        </head><body>
+          <video controls><source src="/streams/ep1.mp4" type="video/mp4"></video>
+          <script>var hls = "https://cdn.anime.example/live/ep1.m3u8?token=abc";</script>
+        </body></html>
+        """
+        info = api._parse_web_html_media(sample_html, "https://anime.example/watch/ep1")
+        self.assertIsNotNone(info)
+        self.assertEqual(info["title"], "Anime Episode 1")
+        self.assertEqual(info["url"], "https://anime.example/streams/ep1.mp4")
+        self.assertEqual(len(info["formats"]), 2)
+        self.assertEqual(info["formats"][1]["protocol"], "m3u8_native")
+        self.assertEqual(info["_petik_fallback"], "web_html_scanner")
 
 
 if __name__ == "__main__":
