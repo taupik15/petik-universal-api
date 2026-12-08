@@ -48,7 +48,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from yt_dlp import YoutubeDL
 
-APP_VERSION = "1.33.5"
+APP_VERSION = "1.33.6"
 MAX_GALLERY_ITEMS = max(1, min(30, int(os.getenv("MAX_GALLERY_ITEMS", "20"))))
 MAX_GALLERY_SOURCE_ITEMS = MAX_GALLERY_ITEMS * 2  # Mixed carousels can contain video entries between photos.
 MAX_GALLERY_FILE_BYTES = int(os.getenv("MAX_GALLERY_FILE_MB", "20")) * 1024 * 1024
@@ -2747,6 +2747,131 @@ def _try_dailymotion_extract(url: str) -> dict | None:
     }
 
 
+def _parse_web_html_media(page_html: str, base_url: str) -> dict | None:
+    """Extract direct public video/audio URLs from HTML (<video>, <source>, og:video, .mp4/.m3u8)."""
+    if not page_html:
+        return None
+    title_match = (
+        re.search(r'<meta[^>]+(?:property|name)=["\'](?:og:title|twitter:title)["\'][^>]+content=["\']([^"\']+)["\']', page_html, re.I)
+        or re.search(r'<title[^>]*>([^<]+)</title>', page_html, re.I)
+    )
+    thumb_match = re.search(
+        r'<meta[^>]+(?:property|name)=["\'](?:og:image|twitter:image)["\'][^>]+content=["\']([^"\']+)["\']',
+        page_html, re.I,
+    )
+    title = html_lib.unescape(title_match.group(1)).strip()[:160] if title_match else (urlparse(base_url).hostname or "Web Video")
+    thumbnail = urljoin(base_url, html_lib.unescape(thumb_match.group(1)).strip()) if thumb_match else None
+
+    raw_candidates: list[str] = []
+    # 1. OpenGraph / Twitter direct video meta tags
+    for m in re.finditer(
+        r'<meta[^>]+(?:property|name)=["\'](?:og:video(?::url|:secure_url)?|twitter:player:stream)["\'][^>]+content=["\']([^"\']+)["\']',
+        page_html, re.I,
+    ):
+        raw_candidates.append(html_lib.unescape(m.group(1)).strip())
+    # 2. <video src="..."> and <source src="...">
+    for m in re.finditer(r'<(?:video|source)\b[^>]+src=["\']([^"\']+)["\']', page_html, re.I):
+        raw_candidates.append(html_lib.unescape(m.group(1)).strip())
+    # 3. Direct media URLs in HTML/inline scripts (.mp4, .m3u8, .webm, .m4a, .mp3)
+    for m in re.finditer(r'(https?://[^\s"\'<>\\]+?\.(?:mp4|m3u8|webm|m4a|mp3)(?:\?[^\s"\'<>\\]*)?)', page_html, re.I):
+        raw_candidates.append(html_lib.unescape(m.group(1)).replace("\\/", "/").strip())
+
+    seen: set[str] = set()
+    formats: list[dict] = []
+    for raw in raw_candidates:
+        if not raw or raw.startswith(("blob:", "data:", "javascript:")):
+            continue
+        resolved = urljoin(base_url, raw)
+        if not resolved.startswith(("http://", "https://")) or resolved in seen:
+            continue
+        seen.add(resolved)
+        path_lower = urlparse(resolved).path.lower()
+        ext = "mp4"
+        protocol = "https" if resolved.startswith("https://") else "http"
+        vcodec = "unknown"
+        acodec = "unknown"
+        if path_lower.endswith(".m3u8") or ".m3u8" in path_lower:
+            ext = "mp4"
+            protocol = "m3u8_native"
+        elif path_lower.endswith(".webm"):
+            ext = "webm"
+        elif path_lower.endswith(".m4a"):
+            ext = "m4a"
+            vcodec = "none"
+        elif path_lower.endswith(".mp3"):
+            ext = "mp3"
+            vcodec = "none"
+        formats.append({
+            "format_id": f"web-{len(formats) + 1}",
+            "url": resolved,
+            "ext": ext,
+            "protocol": protocol,
+            "vcodec": vcodec,
+            "acodec": acodec,
+            "http_headers": {"Referer": base_url},
+        })
+        if len(formats) >= 8:
+            break
+
+    if not formats:
+        return None
+    primary = formats[0]
+    slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", urlparse(base_url).path.strip("/")[-40:] or "web-video").strip("-") or "web-video"
+    return {
+        "id": slug,
+        "title": title,
+        "uploader": urlparse(base_url).hostname or "",
+        "thumbnail": thumbnail,
+        "url": primary["url"],
+        "ext": primary["ext"],
+        "formats": formats,
+        "http_headers": {"Referer": base_url},
+        "webpage_url": base_url,
+        "_petik_fallback": "web_html_scanner",
+    }
+
+
+def _try_web_html_extract(url: str) -> dict | None:
+    """Lightweight SSRF-safe HTML media fallback when yt-dlp cannot extract a generic web page."""
+    try:
+        safe_url = _resolve_safe_web_url(url)
+        opener = urllib.request.build_opener(_SafeWebRedirectHandler())
+        req = urllib.request.Request(
+            safe_url,
+            headers={
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
+                "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
+            },
+        )
+        with opener.open(req, timeout=10) as resp:
+            ctype = (resp.headers.get("Content-Type") or "").lower()
+            if "html" not in ctype and "text" not in ctype and ctype:
+                return None
+            raw = resp.read(1_500_000)
+            final_url = resp.geturl() or safe_url
+            _assert_public_host_dns(final_url)
+        page_html = raw.decode("utf-8", errors="ignore")
+        info = _parse_web_html_media(page_html, final_url)
+        if not info:
+            return None
+        # Validate every discovered media URL points to a public host before returning.
+        valid_formats = []
+        for fmt in info.get("formats") or []:
+            try:
+                _assert_public_host_dns(fmt["url"])
+                valid_formats.append(fmt)
+            except Exception:
+                continue
+        if not valid_formats:
+            return None
+        info["formats"] = valid_formats
+        info["url"] = valid_formats[0]["url"]
+        info["ext"] = valid_formats[0]["ext"]
+        return info
+    except Exception:
+        return None
+
+
 def _extract_info_impl(url: str) -> dict:
     platform = _normalise_and_validate(url)[1]
     if platform != "youtube":
@@ -2765,6 +2890,8 @@ def _extract_info_impl(url: str) -> dict:
                 info = _try_tikwm_extract(url)
             elif platform == "dailymotion":
                 info = _try_dailymotion_extract(url)
+            elif platform == "web":
+                info = _try_web_html_extract(url)
             if not info:
                 raise
         if not info:
@@ -2774,6 +2901,8 @@ def _extract_info_impl(url: str) -> dict:
                 info = _try_tikwm_extract(url)
             elif platform == "dailymotion":
                 info = _try_dailymotion_extract(url)
+            elif platform == "web":
+                info = _try_web_html_extract(url)
         if not info:
             raise RuntimeError("Platform tidak mengembalikan informasi media.")
     else:
