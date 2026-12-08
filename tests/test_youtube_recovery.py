@@ -251,7 +251,7 @@ class TokenRecovery(unittest.TestCase):
 class Limits(unittest.TestCase):
     def test_youtube_role_limits(self):
         limits = api._role_limits("youtube", {})
-        self.assertEqual((limits["max_file_mb"], limits["max_duration_seconds"], limits["max_concurrent_downloads"]), (200, 7200, 1))
+        self.assertEqual((limits["max_file_mb"], limits["max_duration_seconds"], limits["max_concurrent_downloads"]), (1024, 7200, 1))
 
     def test_runtime_status_has_no_secret_fields(self):
         text = str(api._runtime_dependency_status(force=True)).lower()

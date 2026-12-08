@@ -26,7 +26,7 @@ class GenericWebTests(unittest.TestCase):
         api.SERVICE_ROLE = self._orig_role
 
     def test_version_and_services(self):
-        self.assertEqual(api.APP_VERSION, "1.33.7")
+        self.assertEqual(api.APP_VERSION, "1.33.8")
         self.assertIn("web", api.ALL_SERVICES)
 
     def test_public_web_url_accepted_on_social_and_all(self):
@@ -339,6 +339,42 @@ class GenericWebTests(unittest.TestCase):
     def test_web_cloudflare_challenge_detection(self):
         self.assertTrue(api._is_cloudflare_challenge_response(403, {"cf-mitigated": "challenge"}, "<html>Just a moment...</html>"))
         self.assertFalse(api._is_cloudflare_challenge_response(200, {}, "<html><title>Normal</title></html>"))
+
+    def test_youtube_size_limit_does_not_retry_into_antibot_error(self):
+        api.SERVICE_ROLE = "youtube"
+        calls = {"count": 0}
+        oversized_info = {
+            "id": "0RiJKFjcHzM",
+            "title": "Long Movie",
+            "filesize": 1500 * 1024 * 1024,
+            "formats": [{"format_id": "22", "ext": "mp4", "filesize": 1500 * 1024 * 1024, "url": "https://rr1.googlevideo.com/videoplayback"}],
+        }
+
+        class FakeYdl:
+            def __init__(self, opts):
+                self.opts = opts
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def process_ie_result(self, info, download=True):
+                calls["count"] += 1
+                return dict(oversized_info)
+            def extract_info(self, url, download=True):
+                calls["count"] += 1
+                raise RuntimeError("Sign in to confirm you're not a bot")
+
+        orig_ydl = api.YoutubeDL
+        api.YoutubeDL = FakeYdl
+        try:
+            with self.assertRaises(RuntimeError) as ctx:
+                api._download_media_impl(
+                    "https://youtu.be/0RiJKFjcHzM", "video", "max", reuse_info=dict(oversized_info)
+                )
+            self.assertEqual(calls["count"], 1)
+            self.assertIn("melebihi batas server", str(ctx.exception))
+        finally:
+            api.YoutubeDL = orig_ydl
 
 
 if __name__ == "__main__":
