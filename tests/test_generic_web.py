@@ -26,7 +26,7 @@ class GenericWebTests(unittest.TestCase):
         api.SERVICE_ROLE = self._orig_role
 
     def test_version_and_services(self):
-        self.assertEqual(api.APP_VERSION, "1.33.3")
+        self.assertEqual(api.APP_VERSION, "1.33.4")
         self.assertIn("web", api.ALL_SERVICES)
 
     def test_public_web_url_accepted_on_social_and_all(self):
@@ -182,6 +182,59 @@ class GenericWebTests(unittest.TestCase):
         self.assertEqual(api._normalise_and_validate("https://www.instagram.com/p/ABC/")[1], "instagram")
         self.assertEqual(api._normalise_and_validate("https://www.tiktok.com/@a/video/1")[1], "tiktok")
         self.assertEqual(api._normalise_and_validate("https://vimeo.com/123456")[1], "vimeo")
+
+    def test_oversized_web_video_audio_falls_back_to_streaming_extraction(self):
+        info = {
+            "id": "ebe54aku",
+            "title": "Vinland Episode",
+            "url": "https://pixeldrain.com/api/file/ebe54aku",
+            "filesize": 320 * 1024 * 1024,
+            "http_headers": {"User-Agent": "TestUA"},
+        }
+        stream_url, headers = api._pick_remote_web_audio_source(info)
+        self.assertEqual(stream_url, "https://pixeldrain.com/api/file/ebe54aku")
+        self.assertEqual(headers.get("User-Agent"), "TestUA")
+        self.assertEqual(api._info_estimated_filesize(info), 320 * 1024 * 1024)
+
+        called = {}
+
+        class FakeYdl:
+            def __init__(self, opts):
+                self.opts = opts
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def extract_info(self, _url, download=True):
+                # Simulate yt-dlp skipping download because filesize > max_filesize (0 files written)
+                return dict(info)
+
+        def fake_stream_extract(s_url, job_dir, *, headers=None, max_bytes=None):
+            called["url"] = s_url
+            called["max_bytes"] = max_bytes
+            out = job_dir / "web-stream-audio.m4a"
+            out.write_bytes(b"fake-m4a-audio")
+            return out
+
+        orig_ydl = api.YoutubeDL
+        orig_res = api._resolve_safe_web_url
+        orig_ext = api._extract_audio_from_remote_web_url
+        api.YoutubeDL = FakeYdl
+        api._resolve_safe_web_url = lambda u: u
+        api._extract_audio_from_remote_web_url = fake_stream_extract
+        try:
+            path, filename, _ = api._download_media_impl(
+                "https://pixeldrain.com/u/ebe54aku", "audio", "best"
+            )
+            self.assertEqual(called["url"], "https://pixeldrain.com/api/file/ebe54aku")
+            self.assertEqual(called["max_bytes"], api.MAX_FILE_BYTES)
+            self.assertTrue(path.exists())
+            self.assertTrue(filename.endswith(".m4a"))
+            path.unlink(missing_ok=True)
+        finally:
+            api.YoutubeDL = orig_ydl
+            api._resolve_safe_web_url = orig_res
+            api._extract_audio_from_remote_web_url = orig_ext
 
 
 if __name__ == "__main__":
