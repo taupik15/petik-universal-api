@@ -26,7 +26,7 @@ class GenericWebTests(unittest.TestCase):
         api.SERVICE_ROLE = self._orig_role
 
     def test_version_and_services(self):
-        self.assertEqual(api.APP_VERSION, "1.33.6")
+        self.assertEqual(api.APP_VERSION, "1.33.7")
         self.assertIn("web", api.ALL_SERVICES)
 
     def test_public_web_url_accepted_on_social_and_all(self):
@@ -253,6 +253,92 @@ class GenericWebTests(unittest.TestCase):
         self.assertEqual(len(info["formats"]), 2)
         self.assertEqual(info["formats"][1]["protocol"], "m3u8_native")
         self.assertEqual(info["_petik_fallback"], "web_html_scanner")
+
+    def test_web_iframe_depth2_blogger_and_outer_meta_preserved(self):
+        episode_html = """
+        <html><head>
+          <title>Tokyo Episode 10 Sub Indo</title>
+          <meta property="og:image" content="https://img.example/ep10.jpg">
+        </head><body>
+          <iframe src="https://ads.googlesyndication.com/frame.html"></iframe>
+          <div id="embed_holder">
+            <iframe src="https://streamwrap.example/embed/abc123" allowfullscreen></iframe>
+          </div>
+        </body></html>
+        """
+        wrapper_html = """
+        <html><head><title>Player</title></head><body>
+          <iframe src="https://www.blogger.com/video.g?token=XYZ123" allowfullscreen></iframe>
+        </body></html>
+        """
+        blogger_html = r"""
+        <html><head><title>video.g</title></head><body>
+          <script>var VIDEO_CONFIG = {"streams":[{"play_url":"https:\/\/cdn.googlevideo.example\/videoplayback?id=1\u0026mime=video\/mp4","format_id":22}]};</script>
+        </body></html>
+        """
+        pages = {
+            "https://portal.example/episode/ep-10/": ("html", episode_html, "https://portal.example/episode/ep-10/"),
+            "https://streamwrap.example/embed/abc123": ("html", wrapper_html, "https://streamwrap.example/embed/abc123"),
+            "https://www.blogger.com/video.g?token=XYZ123": ("html", blogger_html, "https://www.blogger.com/video.g?token=XYZ123"),
+        }
+        fake_public = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
+        with mock.patch.object(api.socket, "getaddrinfo", return_value=fake_public), \
+             mock.patch.object(api, "_fetch_public_web_html", side_effect=lambda u, **kw: pages.get(u)), \
+             mock.patch.object(api, "_try_ytdlp_embed_extract", return_value=None):
+            info = api._try_web_html_extract("https://portal.example/episode/ep-10/")
+        self.assertIsNotNone(info)
+        self.assertEqual(info["title"], "Tokyo Episode 10 Sub Indo")
+        self.assertEqual(info["thumbnail"], "https://img.example/ep10.jpg")
+        self.assertEqual(info["url"], "https://cdn.googlevideo.example/videoplayback?id=1&mime=video/mp4")
+        self.assertEqual(info["formats"][0]["height"], 720)
+        self.assertEqual(info["formats"][0]["http_headers"]["Referer"], "https://www.blogger.com/video.g?token=XYZ123")
+        self.assertEqual(info["_petik_fallback"], "web_iframe_scanner")
+
+    def test_web_base64_iframe_and_packed_js_unpacker(self):
+        import base64
+        b64_iframe = base64.b64encode(b'<iframe src="https://player.example/v/777" allowfullscreen></iframe>').decode()
+        outer_html = f'<html><title>Mirror Episode</title><option value="{b64_iframe}">Mirror 720p</option></html>'
+        cands = api._extract_web_iframe_candidates(outer_html, "https://portal.example/watch/1")
+        self.assertEqual(cands, ["https://player.example/v/777"])
+
+        packed = (
+            "eval(function(p,a,c,k,e,d){while(c--)if(k[c])p=p.replace(new RegExp('\\\\b'+c.toString(a)+'\\\\b','g'),k[c]);return p;}"
+            "('0({1:\"2://3.4/5/6.7\"})',8,8,'jwplayer|file|https|cdn|video|hls|ep7|m3u8'.split('|'),0,{}))"
+        )
+        info = api._parse_web_html_media(f"<html><title>Packed</title><script>{packed}</script></html>", "https://player.example/v/777")
+        self.assertIsNotNone(info)
+        self.assertEqual(info["url"], "https://cdn.video/hls/ep7.m3u8")
+        self.assertEqual(info["formats"][0]["protocol"], "m3u8_native")
+
+    def test_web_direct_mirror_link_and_download_fallback(self):
+        page_html = """
+        <html><head><title>Episode Mirror Page</title></head><body>
+          <a href="https://example.org/about">About</a>
+          <a href="https://pixeldrain.com/u/abc12345">Pdrain 720p</a>
+        </body></html>
+        """
+        links = api._extract_web_direct_host_links(page_html, "https://portal.example/ep/1")
+        self.assertEqual(links, ["https://pixeldrain.com/u/abc12345"])
+
+        fake_public = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
+        mirror_info = {
+            "id": "abc12345",
+            "title": "Mirror",
+            "url": "https://pixeldrain.com/api/file/abc12345",
+            "ext": "mp4",
+            "formats": [{"format_id": "pd-1", "url": "https://pixeldrain.com/api/file/abc12345", "ext": "mp4"}],
+        }
+        with mock.patch.object(api.socket, "getaddrinfo", return_value=fake_public), \
+             mock.patch.object(api, "_fetch_public_web_html", return_value=("html", page_html, "https://portal.example/ep/1")), \
+             mock.patch.object(api, "_try_ytdlp_embed_extract", return_value=mirror_info):
+            resolved = api._try_web_html_extract("https://portal.example/ep/1")
+        self.assertIsNotNone(resolved)
+        self.assertEqual(resolved["url"], "https://pixeldrain.com/api/file/abc12345")
+        self.assertEqual(resolved["_petik_fallback"], "web_mirror_ytdlp")
+
+    def test_web_cloudflare_challenge_detection(self):
+        self.assertTrue(api._is_cloudflare_challenge_response(403, {"cf-mitigated": "challenge"}, "<html>Just a moment...</html>"))
+        self.assertFalse(api._is_cloudflare_challenge_response(200, {}, "<html><title>Normal</title></html>"))
 
 
 if __name__ == "__main__":
