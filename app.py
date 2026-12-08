@@ -48,7 +48,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from yt_dlp import YoutubeDL
 
-APP_VERSION = "1.33.3"
+APP_VERSION = "1.33.4"
 MAX_GALLERY_ITEMS = max(1, min(30, int(os.getenv("MAX_GALLERY_ITEMS", "20"))))
 MAX_GALLERY_SOURCE_ITEMS = MAX_GALLERY_ITEMS * 2  # Mixed carousels can contain video entries between photos.
 MAX_GALLERY_FILE_BYTES = int(os.getenv("MAX_GALLERY_FILE_MB", "20")) * 1024 * 1024
@@ -4773,6 +4773,101 @@ def _extract_audio_from_video_file(path: Path, max_bytes: int | None = None) -> 
         raise RuntimeError("Ekstraksi audio melewati batas waktu server.") from exc
 
 
+def _info_estimated_filesize(info: dict | None) -> int:
+    """Return the largest reported filesize/filesize_approx in bytes from yt-dlp info."""
+    if not isinstance(info, dict):
+        return 0
+    sizes: list[int] = []
+    for key in ("filesize", "filesize_approx"):
+        val = info.get(key)
+        if isinstance(val, (int, float)) and val > 0:
+            sizes.append(int(val))
+    for fmt in (info.get("formats") or ()):
+        if not isinstance(fmt, dict):
+            continue
+        for key in ("filesize", "filesize_approx"):
+            val = fmt.get(key)
+            if isinstance(val, (int, float)) and val > 0:
+                sizes.append(int(val))
+    return max(sizes) if sizes else 0
+
+
+def _pick_remote_web_audio_source(info: dict | None, fallback_url: str = "") -> tuple[str, dict[str, str]]:
+    """Select a direct HTTP(S) media URL and safe headers from yt-dlp web info."""
+    if isinstance(info, dict):
+        direct = info.get("url")
+        if isinstance(direct, str) and direct.startswith(("http://", "https://")):
+            return direct, dict(info.get("http_headers") or {})
+        formats = [f for f in (info.get("formats") or ()) if isinstance(f, dict) and isinstance(f.get("url"), str) and f["url"].startswith(("http://", "https://"))]
+        # Prefer audio-only stream if available, otherwise muxed stream with audio.
+        audio_only = [f for f in formats if f.get("vcodec") == "none" and f.get("acodec") not in (None, "none")]
+        with_audio = [f for f in formats if f.get("acodec") not in (None, "none")]
+        pool = audio_only or with_audio or formats
+        if pool:
+            chosen = pool[-1]
+            return chosen["url"], dict(chosen.get("http_headers") or info.get("http_headers") or {})
+    if fallback_url and fallback_url.startswith(("http://", "https://")):
+        return fallback_url, {}
+    return "", {}
+
+
+def _extract_audio_from_remote_web_url(
+    stream_url: str,
+    job_dir: Path,
+    *,
+    headers: dict[str, str] | None = None,
+    max_bytes: int | None = None,
+) -> Path | None:
+    """Stream-extract only the audio track from a public web media URL via FFmpeg.
+
+    This avoids downloading multi-hundred-MB full video files (such as Pixeldrain
+    anime episodes) to disk when only the audio track is requested.
+    """
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg or not stream_url or not stream_url.startswith(("http://", "https://")):
+        return None
+    safe_url = _resolve_safe_web_url(stream_url)
+    limit = max_bytes or MAX_FILE_BYTES
+    output = job_dir / "web-stream-audio.m4a"
+    args = [
+        ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-threads", "1",
+        "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "3",
+    ]
+    if headers:
+        safe_lines: list[str] = []
+        allowed = {"user-agent", "referer", "origin", "accept", "accept-language"}
+        for k, v in headers.items():
+            if not isinstance(k, str) or not isinstance(v, str):
+                continue
+            if k.strip().lower() not in allowed:
+                continue
+            clean_v = v.replace("\r", "").replace("\n", "").strip()
+            if clean_v:
+                safe_lines.append(f"{k.strip()}: {clean_v}")
+        if safe_lines:
+            args += ["-headers", "\r\n".join(safe_lines) + "\r\n"]
+    args += [
+        "-i", safe_url,
+        "-map", "0:a:0", "-vn",
+        "-c:a", "aac", "-b:a", "192k",
+        "-movflags", "+faststart",
+        "-fs", str(limit),
+        str(output),
+    ]
+    try:
+        result = subprocess.run(args, capture_output=True, text=True, timeout=TRANSCODE_TIMEOUT_SECONDS, check=False)
+        if result.returncode != 0 or not output.exists() or output.stat().st_size <= 0:
+            output.unlink(missing_ok=True)
+            return None
+        if output.stat().st_size > limit:
+            output.unlink(missing_ok=True)
+            raise RuntimeError("Hasil audio melebihi batas ukuran berkas Petik.")
+        return output
+    except subprocess.TimeoutExpired as exc:
+        output.unlink(missing_ok=True)
+        raise RuntimeError("Ekstraksi audio melewati batas waktu server.") from exc
+
+
 def _apply_gallery_mode(files: list[Path], mode: str = "all") -> tuple[list[Path], list[dict]]:
     """Select Carousel output type: video keeps photo/video; audio extracts video tracks and keeps standalone audio."""
     mode = mode if mode in {"video", "audio"} else "all"
@@ -6361,7 +6456,20 @@ def _download_media_impl(url: str, mode: str, quality: str, reuse_info: dict | N
                     IMAGE_EXTENSIONS | {".json", ".description", ".vtt", ".srt", ".part", ".ass", ".lrc", ".txt"}
                 )
             ]
+            if not candidates and mode == "audio" and platform == "web":
+                stream_url, stream_headers = _pick_remote_web_audio_source(info, fallback_url=url)
+                if stream_url:
+                    extracted_remote = _extract_audio_from_remote_web_url(
+                        stream_url, job_dir, headers=stream_headers, max_bytes=MAX_FILE_BYTES
+                    )
+                    if extracted_remote:
+                        candidates = [extracted_remote]
             if not candidates:
+                est_size = _info_estimated_filesize(info)
+                if est_size and est_size > MAX_FILE_BYTES:
+                    raise RuntimeError(
+                        f"Ukuran berkas sumber ({est_size // (1024 * 1024)} MB) melebihi batas server ({MAX_FILE_MB} MB)."
+                    )
                 raise RuntimeError("Extractor membaca tautan, tetapi berkas media tidak terbentuk.")
             file_path = max(candidates, key=lambda path: path.stat().st_size)
             if mode == "audio" and file_path.suffix.lower() in VIDEO_EXTENSIONS:

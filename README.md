@@ -1,4 +1,4 @@
-# Petik Universal Extractor API (`v1.33.3`)
+# Petik Universal Extractor API (`v1.33.4`)
 
 Backend ringan berbasis FastAPI + `yt-dlp` + `gallery-dl` + `ffmpeg` untuk **Petik Downloader** dan **VideoPlayer Vocal Remover** di Render Free (512 MB RAM).
 
@@ -10,7 +10,7 @@ Satu repositori ini dipakai oleh dua service Render:
 
 ## Endpoint Utama
 
-- `GET /` & `GET /health` — status layanan ringan bebas probe (versi `1.33.3`), limit unduhan, dan kapabilitas publik.
+- `GET /` & `GET /health` — status layanan ringan bebas probe (versi `1.33.4`), limit unduhan, dan kapabilitas publik.
 - `GET /api/diagnostics/health` (atau `GET /health?detail=1`) — diagnostik detail khusus admin (mewajibkan `X-Petik-Admin-Token` / `X-Petik-Restart-Token`).
 - `POST /api/inspect` — membaca metadata, opsi kualitas video/audio, dan URL preview.
 - `POST /api/download` & `POST /` — mengunduh video/audio dan mengembalikan tautan token sementara `/api/file/{token}` (TTL default 10 menit).
@@ -20,8 +20,9 @@ Satu repositori ini dipakai oleh dua service Render:
 - `GET /api/progress` — status progres unduhan aktif (dengan rate-limit ringan).
 - `POST /api/youtube/restart` — restart terkontrol khusus admin (fail-closed HTTP 503 bila `YOUTUBE_RESTART_TOKEN` belum dikonfigurasi).
 
-## Pembaruan Terbaru (`v1.33.0` – `v1.33.3`)
+## Pembaruan Terbaru (`v1.33.0` – `v1.33.4`)
 
+- **Ekstraksi Audio Streaming untuk Video Web Besar (`v1.33.4`):** Saat `mode=audio` pada tautan web umum (mis. Pixeldrain MP4 > 140 MB) melewati batas `max_filesize` video penuh, API kini langsung mengekstrak trek audionya secara streaming lewat `ffmpeg` (`_extract_audio_from_remote_web_url`, aman SSRF) tanpa menyimpan video penuh ke disk, serta melaporkan pesan batas ukuran yang jelas bila file tetap melebihi batas.
 - **Perbaikan Ekstraksi Audio Video Panjang & Hemat RAM Render (`v1.33.3`):** `_extract_audio_from_video_file()` kini memakai `max_bytes=MAX_FILE_BYTES` (260 MB untuk YouTube) saat dipanggil dari `/api/download` alih-alih batas galeri 20 MB; dan saat `BGUTIL_POT_PROVIDER_ENABLED=0`, `yt-dlp` diberi `fetch_pot=never` agar plugin `bgutil:script-deno` tidak memicu lonjakan RAM ~500 MB.
 - **Platform & Normalisasi Tautan:** tambah layanan first-class `twitch`, `bluesky`, `bilibili`, `streamable`, dan `lnkd.in`, serta ekstraksi URL otomatis dari teks share & pembuka bungkus Google Redirect/AMP (`google.*/url?q=...`, `/amp/s/...`).
 - **Cadangan Ekstraktor Multi-Lapis:** Innertube IOS audio via `_youtube_proxy()`, Piped API publik (`PETIK_PIPED_APIS`), `vxtwitter`/`fxtwitter` untuk X, `tikwm` untuk TikTok, dan Dailymotion metadata API.
