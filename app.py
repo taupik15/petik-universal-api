@@ -48,7 +48,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from yt_dlp import YoutubeDL
 
-APP_VERSION = "1.33.4"
+APP_VERSION = "1.33.5"
 MAX_GALLERY_ITEMS = max(1, min(30, int(os.getenv("MAX_GALLERY_ITEMS", "20"))))
 MAX_GALLERY_SOURCE_ITEMS = MAX_GALLERY_ITEMS * 2  # Mixed carousels can contain video entries between photos.
 MAX_GALLERY_FILE_BYTES = int(os.getenv("MAX_GALLERY_FILE_MB", "20")) * 1024 * 1024
@@ -4829,7 +4829,7 @@ def _extract_audio_from_remote_web_url(
     safe_url = _resolve_safe_web_url(stream_url)
     limit = max_bytes or MAX_FILE_BYTES
     output = job_dir / "web-stream-audio.m4a"
-    args = [
+    base_args = [
         ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-threads", "1",
         "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "3",
     ]
@@ -4845,24 +4845,27 @@ def _extract_audio_from_remote_web_url(
             if clean_v:
                 safe_lines.append(f"{k.strip()}: {clean_v}")
         if safe_lines:
-            args += ["-headers", "\r\n".join(safe_lines) + "\r\n"]
-    args += [
-        "-i", safe_url,
-        "-map", "0:a:0", "-vn",
-        "-c:a", "aac", "-b:a", "192k",
-        "-movflags", "+faststart",
-        "-fs", str(limit),
-        str(output),
-    ]
+            base_args += ["-headers", "\r\n".join(safe_lines) + "\r\n"]
+    base_args += ["-i", safe_url, "-map", "0:a:0", "-vn"]
+
+    # Try zero-CPU stream copy first (works for almost all MP4/AAC web videos like Pixeldrain);
+    # fall back to AAC 192k only if the source audio codec cannot be muxed into .m4a as-is.
+    attempts = (
+        ["-c:a", "copy"],
+        ["-c:a", "aac", "-b:a", "192k"],
+    )
     try:
-        result = subprocess.run(args, capture_output=True, text=True, timeout=TRANSCODE_TIMEOUT_SECONDS, check=False)
-        if result.returncode != 0 or not output.exists() or output.stat().st_size <= 0:
+        for codec_args in attempts:
             output.unlink(missing_ok=True)
-            return None
-        if output.stat().st_size > limit:
+            args = base_args + codec_args + ["-movflags", "+faststart", "-fs", str(limit), str(output)]
+            result = subprocess.run(args, capture_output=True, text=True, timeout=TRANSCODE_TIMEOUT_SECONDS, check=False)
+            if result.returncode == 0 and output.exists() and output.stat().st_size > 0:
+                if output.stat().st_size > limit:
+                    output.unlink(missing_ok=True)
+                    raise RuntimeError("Hasil audio melebihi batas ukuran berkas Petik.")
+                return output
             output.unlink(missing_ok=True)
-            raise RuntimeError("Hasil audio melebihi batas ukuran berkas Petik.")
-        return output
+        return None
     except subprocess.TimeoutExpired as exc:
         output.unlink(missing_ok=True)
         raise RuntimeError("Ekstraksi audio melewati batas waktu server.") from exc
