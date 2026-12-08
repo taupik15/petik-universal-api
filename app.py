@@ -48,7 +48,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from yt_dlp import YoutubeDL
 
-APP_VERSION = "1.33.7"
+APP_VERSION = "1.33.8"
 MAX_GALLERY_ITEMS = max(1, min(30, int(os.getenv("MAX_GALLERY_ITEMS", "20"))))
 MAX_GALLERY_SOURCE_ITEMS = MAX_GALLERY_ITEMS * 2  # Mixed carousels can contain video entries between photos.
 MAX_GALLERY_FILE_BYTES = int(os.getenv("MAX_GALLERY_FILE_MB", "20")) * 1024 * 1024
@@ -65,7 +65,7 @@ THREADS_CRAWLER_UA = "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif", ".heic"}
 AUDIO_EXTENSIONS = {".mp3", ".m4a", ".aac", ".wav", ".flac", ".ogg", ".opus", ".weba", ".wma"}
 FILE_TTL_SECONDS = int(os.getenv("FILE_TTL_SECONDS", "600"))
-MAX_TEMP_TOTAL_MB = max(64, int(os.getenv("MAX_TEMP_TOTAL_MB", "350") or 350))
+MAX_TEMP_TOTAL_MB = max(64, int(os.getenv("MAX_TEMP_TOTAL_MB", "1400") or 1400))
 MAX_TEMP_TOTAL_BYTES = MAX_TEMP_TOTAL_MB * 1024 * 1024
 RATE_LIMIT_COUNT = max(1, int(os.getenv("RATE_LIMIT_COUNT", "40")))
 RATE_LIMIT_WINDOW = max(60, int(os.getenv("RATE_LIMIT_WINDOW_SECONDS", "300")))
@@ -118,21 +118,27 @@ def _role_limits(role: str, environ: dict[str, str] | None = None) -> dict[str, 
     """Return isolated limits. Role-specific settings always win over legacy shared vars."""
     env = os.environ if environ is None else environ
     if role == "youtube":
+        max_file_mb = _read_env_int(env, "YOUTUBE_MAX_FILE_MB", 1024, 1, 8192)
         return {
-            "max_file_mb": _read_env_int(env, "YOUTUBE_MAX_FILE_MB", 200, 1, 8192),
+            "max_file_mb": max_file_mb,
+            "max_audio_mb": min(max_file_mb, _read_env_int(env, "YOUTUBE_MAX_AUDIO_MB", 400, 1, 4096)),
             "max_duration_seconds": _read_env_int(env, "YOUTUBE_MAX_DURATION_SECONDS", 7200, 60, 43200),
             "max_concurrent_downloads": _read_env_int(env, "YOUTUBE_MAX_CONCURRENT_DOWNLOADS", 1, 1, 4),
             "transcode_timeout_seconds": _read_env_int(env, "YOUTUBE_TRANSCODE_TIMEOUT_SECONDS", 900, 60, 3600),
         }
     if role == "social":
+        max_file_mb = _read_env_int(env, "SOCIAL_MAX_FILE_MB", 140, 1, 4096)
         return {
-            "max_file_mb": _read_env_int(env, "SOCIAL_MAX_FILE_MB", 140, 1, 4096),
+            "max_file_mb": max_file_mb,
+            "max_audio_mb": min(max_file_mb, _read_env_int(env, "SOCIAL_MAX_AUDIO_MB", 400, 1, 4096)),
             "max_duration_seconds": _read_env_int(env, "SOCIAL_MAX_DURATION_SECONDS", 3600, 60, 43200),
             "max_concurrent_downloads": _read_env_int(env, "SOCIAL_MAX_CONCURRENT_DOWNLOADS", 1, 1, 4),
             "transcode_timeout_seconds": _read_env_int(env, "SOCIAL_TRANSCODE_TIMEOUT_SECONDS", 240, 60, 1800),
         }
+    max_file_mb = _read_env_int(env, "MAX_FILE_MB", 140, 1, 8192)
     return {
-        "max_file_mb": _read_env_int(env, "MAX_FILE_MB", 140, 1, 8192),
+        "max_file_mb": max_file_mb,
+        "max_audio_mb": min(max_file_mb, _read_env_int(env, "MAX_AUDIO_MB", 400, 1, 4096)),
         "max_duration_seconds": _read_env_int(env, "MAX_DURATION_SECONDS", 3600, 60, 43200),
         "max_concurrent_downloads": _read_env_int(env, "MAX_CONCURRENT_DOWNLOADS", 1, 1, 4),
         "transcode_timeout_seconds": _read_env_int(env, "TRANSCODE_TIMEOUT_SECONDS", 240, 60, 3600),
@@ -150,6 +156,8 @@ def _read_env_int(env: dict[str, str], name: str, default: int, minimum: int, ma
 _ACTIVE_LIMITS = _role_limits(SERVICE_ROLE)
 MAX_FILE_MB = _ACTIVE_LIMITS["max_file_mb"]
 MAX_FILE_BYTES = MAX_FILE_MB * 1024 * 1024
+MAX_AUDIO_MB = _ACTIVE_LIMITS["max_audio_mb"]
+MAX_AUDIO_BYTES = MAX_AUDIO_MB * 1024 * 1024
 MAX_DURATION_SECONDS = _ACTIVE_LIMITS["max_duration_seconds"]
 MAX_CONCURRENT = _ACTIVE_LIMITS["max_concurrent_downloads"]
 TRANSCODE_TIMEOUT_SECONDS = _ACTIVE_LIMITS["transcode_timeout_seconds"]
@@ -7064,12 +7072,14 @@ def _download_media_impl(url: str, mode: str, quality: str, reuse_info: dict | N
             fmt_for_attempt = _youtube_hls_format_selector(quality)
         else:
             fmt_for_attempt = fmt
+        effective_max_bytes = min(MAX_FILE_BYTES, MAX_AUDIO_BYTES) if mode == "audio" else MAX_FILE_BYTES
+        effective_max_mb = max(1, effective_max_bytes // (1024 * 1024))
         options.update(_download_progress_hooks(url, mode))
         options.update({
             "format": fmt_for_attempt,
             "outtmpl": outtmpl,
             "match_filter": duration_filter,
-            "max_filesize": MAX_FILE_BYTES,
+            "max_filesize": effective_max_bytes,
             "postprocessors": postprocessors,
             "restrictfilenames": True,
             "windowsfilenames": True,
@@ -7115,19 +7125,19 @@ def _download_media_impl(url: str, mode: str, quality: str, reuse_info: dict | N
                     IMAGE_EXTENSIONS | {".json", ".description", ".vtt", ".srt", ".part", ".ass", ".lrc", ".txt"}
                 )
             ]
-            if not candidates and mode == "audio" and platform == "web":
-                stream_url, stream_headers = _pick_remote_web_audio_source(info, fallback_url=url)
+            if not candidates and mode == "audio" and platform in ("web", "youtube"):
+                stream_url, stream_headers = _pick_remote_web_audio_source(info, fallback_url=url if platform == "web" else "")
                 if stream_url:
                     extracted_remote = _extract_audio_from_remote_web_url(
-                        stream_url, job_dir, headers=stream_headers, max_bytes=MAX_FILE_BYTES
+                        stream_url, job_dir, headers=stream_headers, max_bytes=effective_max_bytes
                     )
                     if extracted_remote:
                         candidates = [extracted_remote]
             if not candidates:
                 est_size = _info_estimated_filesize(info)
-                if est_size and est_size > MAX_FILE_BYTES:
+                if est_size and est_size > effective_max_bytes:
                     raise RuntimeError(
-                        f"Ukuran berkas sumber ({est_size // (1024 * 1024)} MB) melebihi batas server ({MAX_FILE_MB} MB)."
+                        f"Ukuran berkas sumber ({est_size // (1024 * 1024)} MB) melebihi batas server ({effective_max_mb} MB)."
                     )
                 raise RuntimeError("Extractor membaca tautan, tetapi berkas media tidak terbentuk.")
             file_path = max(candidates, key=lambda path: path.stat().st_size)
@@ -7135,22 +7145,22 @@ def _download_media_impl(url: str, mode: str, quality: str, reuse_info: dict | N
                 # Several social extractors (notably Pinterest/X) expose one
                 # muxed video URL instead of a distinct audio-only format.
                 # Extract its real audio stream before validating the result.
-                file_path = _extract_audio_from_video_file(file_path, max_bytes=MAX_FILE_BYTES)
+                file_path = _extract_audio_from_video_file(file_path, max_bytes=effective_max_bytes)
             if mode == "audio" and (output_format != "original" or audio_quality != "best"):
                 file_path = _transcode_media_file(
                     file_path, "audio",
                     _gallery_settings({"audioFormat": output_format, "audioQuality": audio_quality}),
-                    max_bytes=MAX_FILE_BYTES,
+                    max_bytes=effective_max_bytes,
                 )
             elif mode == "video" and (output_format == "mp4" or quality not in {"max", "best"}):
                 file_path = _transcode_media_file(
                     file_path, "video",
                     _gallery_settings({"videoFormat": output_format, "videoQuality": quality}),
-                    max_bytes=MAX_FILE_BYTES,
+                    max_bytes=effective_max_bytes,
                 )
             size = file_path.stat().st_size
-            if size <= 0 or size > MAX_FILE_BYTES:
-                raise RuntimeError(f"Ukuran berkas di luar batas Petik (maksimal {MAX_FILE_BYTES // (1024 * 1024)} MB).")
+            if size <= 0 or size > effective_max_bytes:
+                raise RuntimeError(f"Ukuran berkas di luar batas Petik (maksimal {effective_max_mb} MB).")
             if mode == "audio" and file_path.suffix.lower() not in (AUDIO_EXTENSIONS | {".webm"}):
                 raise RuntimeError("Extractor tidak menghasilkan format audio yang didukung.")
             if mode == "video" and file_path.suffix.lower() not in {".mp4", ".m4v", ".mov", ".webm", ".mkv"}:
@@ -7162,8 +7172,12 @@ def _download_media_impl(url: str, mode: str, quality: str, reuse_info: dict | N
         except Exception as exc:
             last_error = exc
             shutil.rmtree(job_dir, ignore_errors=True)
+            is_size_limit_error = any(
+                term in str(exc or "").lower()
+                for term in ("melebihi batas server", "di luar batas petik", "melebihi batas ukuran")
+            )
             if platform != "youtube":
-                if reuse_attempt:
+                if reuse_attempt and not is_size_limit_error:
                     time.sleep(1.0)
                     continue  # cached inspect info failed (e.g. expired URL); fall back to fresh extract_info
                 raise
@@ -7177,6 +7191,8 @@ def _download_media_impl(url: str, mode: str, quality: str, reuse_info: dict | N
             previous_client, previous_error_code = str(client), code
             failure_codes.append(code)
             _record_youtube_attempt(str(client), "download-failed", code, stage=stage)
+            if is_size_limit_error:
+                break
             # Bounded token recovery: only for a GVS 403 after a token was actually handed over.
             if (
                 _youtube_is_gvs_403(code, stage) and recoveries_used < YOUTUBE_TOKEN_RECOVERY_MAX
