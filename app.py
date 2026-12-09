@@ -48,7 +48,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from yt_dlp import YoutubeDL
 
-APP_VERSION = "1.33.8"
+APP_VERSION = "1.33.9"
 MAX_GALLERY_ITEMS = max(1, min(30, int(os.getenv("MAX_GALLERY_ITEMS", "20"))))
 MAX_GALLERY_SOURCE_ITEMS = MAX_GALLERY_ITEMS * 2  # Mixed carousels can contain video entries between photos.
 MAX_GALLERY_FILE_BYTES = int(os.getenv("MAX_GALLERY_FILE_MB", "20")) * 1024 * 1024
@@ -121,7 +121,7 @@ def _role_limits(role: str, environ: dict[str, str] | None = None) -> dict[str, 
         max_file_mb = _read_env_int(env, "YOUTUBE_MAX_FILE_MB", 1024, 1, 8192)
         return {
             "max_file_mb": max_file_mb,
-            "max_audio_mb": min(max_file_mb, _read_env_int(env, "YOUTUBE_MAX_AUDIO_MB", 400, 1, 4096)),
+            "max_audio_mb": min(max_file_mb, _read_env_int(env, "YOUTUBE_MAX_AUDIO_MB", 650, 1, 4096)),
             "max_duration_seconds": _read_env_int(env, "YOUTUBE_MAX_DURATION_SECONDS", 7200, 60, 43200),
             "max_concurrent_downloads": _read_env_int(env, "YOUTUBE_MAX_CONCURRENT_DOWNLOADS", 1, 1, 4),
             "transcode_timeout_seconds": _read_env_int(env, "YOUTUBE_TRANSCODE_TIMEOUT_SECONDS", 900, 60, 3600),
@@ -5340,7 +5340,7 @@ def _transcode_media_file(path: Path, media_type: str, settings: dict, max_bytes
         elif target_ext == ".wav":
             args += ["-c:a", "pcm_s16le"]
         elif target_ext == ".flac":
-            args += ["-c:a", "flac"]
+            args += ["-c:a", "flac", "-compression_level", "0"]
         elif target_ext in {".ogg", ".opus", ".weba", ".webm"}:
             args += ["-c:a", "libopus"]
             if quality != "best": args += ["-b:a", f"{quality}k"]
@@ -5359,9 +5359,12 @@ def _transcode_media_file(path: Path, media_type: str, settings: dict, max_bytes
             detail = (result.stderr or "Konversi media gagal.").strip().splitlines()[-1][:220]
             raise RuntimeError(detail)
         limit = max_bytes or (MAX_GALLERY_VIDEO_BYTES if media_type == "video" else MAX_GALLERY_FILE_BYTES)
-        if output.stat().st_size > limit:
+        out_size = output.stat().st_size
+        if out_size > limit:
             output.unlink(missing_ok=True)
-            raise RuntimeError("Hasil konversi melebihi batas ukuran berkas Petik.")
+            raise RuntimeError(
+                f"Hasil konversi ({max(1, out_size // (1024 * 1024))} MB) melebihi batas ukuran berkas Petik ({max(1, limit // (1024 * 1024))} MB)."
+            )
         path.unlink(missing_ok=True)
         return output
     except subprocess.TimeoutExpired as exc:

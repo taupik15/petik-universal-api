@@ -1,4 +1,4 @@
-# Petik Universal Extractor API (`v1.33.8`)
+# Petik Universal Extractor API (`v1.33.9`)
 
 Backend ringan berbasis FastAPI + `yt-dlp` + `gallery-dl` + `ffmpeg` untuk **Petik Downloader** dan **VideoPlayer Vocal Remover** di Render Free (512 MB RAM).
 
@@ -10,7 +10,7 @@ Satu repositori ini dipakai oleh dua service Render:
 
 ## Endpoint Utama
 
-- `GET /` & `GET /health` — status layanan ringan bebas probe (versi `1.33.8`), limit unduhan, dan kapabilitas publik.
+- `GET /` & `GET /health` — status layanan ringan bebas probe (versi `1.33.9`), limit unduhan, dan kapabilitas publik.
 - `GET /api/diagnostics/health` (atau `GET /health?detail=1`) — diagnostik detail khusus admin (mewajibkan `X-Petik-Admin-Token` / `X-Petik-Restart-Token`).
 - `POST /api/inspect` — membaca metadata, opsi kualitas video/audio, dan URL preview.
 - `POST /api/download` & `POST /` — mengunduh video/audio dan mengembalikan tautan token sementara `/api/file/{token}` (TTL default 10 menit).
@@ -20,9 +20,10 @@ Satu repositori ini dipakai oleh dua service Render:
 - `GET /api/progress` — status progres unduhan aktif (dengan rate-limit ringan).
 - `POST /api/youtube/restart` — restart terkontrol khusus admin (fail-closed HTTP 503 bila `YOUTUBE_RESTART_TOKEN` belum dikonfigurasi).
 
-## Pembaruan Terbaru (`v1.33.0` – `v1.33.8`)
+## Pembaruan Terbaru (`v1.33.0` – `v1.33.9`)
 
-- **Batas YouTube 1 GB Video / 400 MB Audio & Fix Retry Batas Ukuran (`v1.33.8`):** Menaikkan default `YOUTUBE_MAX_FILE_MB` ke `1024 MB` (1 GB), menambah batas `YOUTUBE_MAX_AUDIO_MB` (`400 MB`), menaikkan `MAX_TEMP_TOTAL_MB` ke `1400 MB`, mengaktifkan fallback streaming FFmpeg `-c:a copy` juga untuk YouTube `mode=audio` bila sumber muxed melebihi batas, dan menghentikan retry client cadangan seketika bila gagal karena batas ukuran berkas (tidak lagi memakan waktu ~1 menit lalu tertimpa pesan error anti-bot).
+- **FLAC Cepat (`-compression_level 0`) & Batas Audio YouTube 650 MB (`v1.33.9`):** Konversi `.flac` kini memakai `-compression_level 0` (100% lossless namun jauh lebih cepat di CPU 0.1 vCPU Render Free agar tidak terkena timeout HTTP), `YOUTUBE_MAX_AUDIO_MB` dinaikkan ke `650 MB`, dan pesan error hasil konversi kini menyertakan ukuran aktual vs batas server.
+- **Batas YouTube 1 GB Video / 400 MB Audio & Fix Retry Batas Ukuran (`v1.33.8`):** Menaikkan default `YOUTUBE_MAX_FILE_MB` ke `1024 MB` (1 GB), menambah batas `YOUTUBE_MAX_AUDIO_MB`, menaikkan `MAX_TEMP_TOTAL_MB` ke `1400 MB`, mengaktifkan fallback streaming FFmpeg `-c:a copy` juga untuk YouTube `mode=audio` bila sumber muxed melebihi batas, dan menghentikan retry client cadangan seketika bila gagal karena batas ukuran berkas.
 - **Resolver Iframe Embed, JS Player & TLS `curl_cffi` untuk Web Umum (`v1.33.7`):** `_try_web_html_extract()` kini memakai `curl_cffi` (Chrome TLS dengan validasi SSRF per redirect hop), mengikuti pemutar `<iframe>` tertanam hingga kedalaman 2 (termasuk embed Base64 & delegasi ke `yt-dlp`), memindai konfigurasi player JS (JWPlayer/Video.js/Plyr, JSON-LD `VideoObject`, Blogger `VIDEO_CONFIG`, unpacker `p,a,c,k,e,d` murni Python), cadangan tautan mirror publik langsung (`pixeldrain`/`.mp4`), terhubung penuh ke `/api/download`, serta meneruskan header `Referer` per-format di `/api/preview`.
 - **Pemindai HTML Ringan untuk Halaman Web Umum (`v1.33.6`):** Saat `yt-dlp` gagal mengekstrak halaman web publik non-DRM (`platform == "web"`), `_try_web_html_extract()` memindai tag `og:video`, `<video>`, `<source>`, dan tautan langsung `.mp4`/`.m3u8`/`.webm`/`.m4a` (aman SSRF, batas baca 1,5 MB) sebagai cadangan ringan tanpa browser headless.
 - **Stream-Copy Audio Web (`-c:a copy`) (`v1.33.5`):** `_extract_audio_from_remote_web_url()` kini mencoba `-c:a copy` lebih dulu (menyalin bitstream AAC asli tanpa encode ulang CPU), lalu otomatis fallback ke `aac 192k` hanya bila codec sumber tidak kompatibel dengan kontainer `.m4a`.
