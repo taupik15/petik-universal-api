@@ -26,7 +26,7 @@ class GenericWebTests(unittest.TestCase):
         api.SERVICE_ROLE = self._orig_role
 
     def test_version_and_services(self):
-        self.assertEqual(api.APP_VERSION, "1.33.10")
+        self.assertEqual(api.APP_VERSION, "1.33.11")
         self.assertIn("web", api.ALL_SERVICES)
 
     def test_public_web_url_accepted_on_social_and_all(self):
@@ -482,6 +482,47 @@ class GenericWebTests(unittest.TestCase):
             self.assertIn(pub2["requestCapacity"]["capacityState"], {"ok", "busy"})
         finally:
             api._memory_pressure_high = orig_mem
+
+    def test_youtube_stale_cookie_falls_back_to_cookieless_clients(self):
+        self.assertTrue(api._youtube_should_fallback("ERROR: [youtube] zm67WZRc_nA: The page needs to be reloaded."))
+        seen_cookiefiles = []
+
+        class FakeYdl:
+            def __init__(self, opts):
+                self.opts = opts
+                seen_cookiefiles.append("cookiefile" in opts)
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def extract_info(self, url, download=False):
+                if "cookiefile" in self.opts:
+                    raise RuntimeError("ERROR: [youtube] zm67WZRc_nA: The page needs to be reloaded.")
+                return {
+                    "id": "zm67WZRc_nA",
+                    "title": "Test Video",
+                    "formats": [{"format_id": "18", "ext": "mp4", "vcodec": "avc1", "acodec": "mp4a", "url": "https://rr1.googlevideo.com/videoplayback"}],
+                }
+
+        orig_ydl = api.YoutubeDL
+        orig_cfg = api._youtube_cookie_configured
+        orig_cf = api._youtube_cookies_file
+        orig_pause = api._youtube_fallback_pause
+        api.SERVICE_ROLE = "youtube"
+        api.YoutubeDL = FakeYdl
+        api._youtube_cookie_configured = lambda: True
+        api._youtube_cookies_file = lambda: "/tmp/fake-yt-cookies.txt"
+        api._youtube_fallback_pause = lambda: None
+        try:
+            info = api._extract_info_impl("https://youtu.be/zm67WZRc_nA")
+            self.assertTrue(info.get("_petik_youtube_cookieless"))
+            self.assertIn(True, seen_cookiefiles)
+            self.assertIn(False, seen_cookiefiles)
+        finally:
+            api.YoutubeDL = orig_ydl
+            api._youtube_cookie_configured = orig_cfg
+            api._youtube_cookies_file = orig_cf
+            api._youtube_fallback_pause = orig_pause
 
 
 if __name__ == "__main__":
