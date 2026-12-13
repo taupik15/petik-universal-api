@@ -48,7 +48,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from yt_dlp import YoutubeDL
 
-APP_VERSION = "1.33.9"
+APP_VERSION = "1.33.10"
 MAX_GALLERY_ITEMS = max(1, min(30, int(os.getenv("MAX_GALLERY_ITEMS", "20"))))
 MAX_GALLERY_SOURCE_ITEMS = MAX_GALLERY_ITEMS * 2  # Mixed carousels can contain video entries between photos.
 MAX_GALLERY_FILE_BYTES = int(os.getenv("MAX_GALLERY_FILE_MB", "20")) * 1024 * 1024
@@ -73,6 +73,9 @@ PREVIEW_MAX_CONCURRENT = max(2, int(os.getenv("PREVIEW_MAX_CONCURRENT", "3")))
 PREVIEW_RATE_COUNT = max(30, int(os.getenv("PREVIEW_RATE_COUNT", "240")))
 PREVIEW_MAX_STREAM_BYTES = max(1, int(os.getenv("PREVIEW_MAX_STREAM_MB", "100") or 100)) * 1024 * 1024
 PREVIEW_MAX_STREAM_SECONDS = max(10, int(os.getenv("PREVIEW_MAX_STREAM_SECONDS", "180") or 180))
+DIRECT_STREAM_MAX_MB = max(100, min(8192, int(os.getenv("DIRECT_STREAM_MAX_MB", "2048") or 2048)))
+DIRECT_STREAM_MAX_BYTES = DIRECT_STREAM_MAX_MB * 1024 * 1024
+DIRECT_STREAM_MAX_SECONDS = max(60, int(os.getenv("DIRECT_STREAM_MAX_SECONDS", "1800") or 1800))
 PREVIEW_CACHE_MAX_ENTRIES = 128
 DOWNLOAD_PROGRESS_MAX_ENTRIES = 256
 PROGRESS_RATE_COUNT = max(60, int(os.getenv("PROGRESS_RATE_COUNT", "360")))
@@ -312,6 +315,7 @@ preview_slots = threading.BoundedSemaphore(PREVIEW_MAX_CONCURRENT)
 preview_rate_events: dict[str, deque[float]] = defaultdict(deque)
 progress_rate_events: dict[str, deque[float]] = defaultdict(deque)
 active_files: dict[str, tuple[Path, str, float]] = {}
+active_streams: dict[str, dict] = {}
 rate_events: dict[str, deque[float]] = defaultdict(deque)
 state_lock = threading.Lock()
 preview_cache: dict[str, tuple[str, dict, float]] = {}
@@ -935,6 +939,9 @@ def _cleanup_expired() -> None:
         for token in expired:
             path, _, _ = active_files.pop(token)
             expired_dirs.append(path.parent)
+        expired_streams = [token for token, meta in active_streams.items() if float(meta.get("expiry") or 0) <= now]
+        for token in expired_streams:
+            active_streams.pop(token, None)
     for folder in expired_dirs:
         shutil.rmtree(folder, ignore_errors=True)
     # A download may legitimately run near the one-hour media-duration cap.
@@ -5470,6 +5477,126 @@ def _pick_remote_web_audio_source(info: dict | None, fallback_url: str = "") -> 
     return "", {}
 
 
+_NON_PROGRESSIVE_PROTOCOLS = {"m3u8", "m3u8_native", "http_dash_segments", "dash", "ism", "f4m"}
+
+
+def _is_progressive_media_candidate(url: str, protocol: str = "") -> bool:
+    if not isinstance(url, str) or not url.startswith(("http://", "https://")):
+        return False
+    proto = str(protocol or "").strip().lower()
+    if proto in _NON_PROGRESSIVE_PROTOCOLS:
+        return False
+    path = (urlparse(url).path or "").lower()
+    if path.endswith((".m3u8", ".mpd", ".ism", ".f4m")):
+        return False
+    return True
+
+
+def _sanitize_stream_headers(headers: dict | None) -> dict[str, str]:
+    safe: dict[str, str] = {}
+    if not isinstance(headers, dict):
+        return safe
+    allowed = {"user-agent", "referer", "origin", "accept", "accept-language"}
+    for key, val in headers.items():
+        if not isinstance(key, str) or not isinstance(val, str):
+            continue
+        if key.strip().lower() not in allowed:
+            continue
+        clean_v = val.replace("\r", "").replace("\n", "").strip()
+        if clean_v:
+            safe[key.strip()] = clean_v
+    return safe
+
+
+def _pick_remote_web_video_source(info: dict | None, fallback_url: str = "") -> tuple[str, dict[str, str]]:
+    """Select a direct progressive HTTP(S) video URL (non-HLS/DASH) from yt-dlp web info."""
+    if isinstance(info, dict):
+        direct = info.get("url")
+        if _is_progressive_media_candidate(direct or "", str(info.get("protocol") or "")):
+            return str(direct), _sanitize_stream_headers(info.get("http_headers"))
+        formats = [
+            f for f in (info.get("formats") or ())
+            if isinstance(f, dict) and _is_progressive_media_candidate(str(f.get("url") or ""), str(f.get("protocol") or ""))
+        ]
+        muxed = [f for f in formats if f.get("vcodec") not in (None, "none") and f.get("acodec") not in (None, "none")]
+        with_video = [f for f in formats if f.get("vcodec") not in (None, "none")]
+        pool = muxed or with_video or formats
+        if pool:
+            chosen = pool[-1]
+            return str(chosen["url"]), _sanitize_stream_headers(chosen.get("http_headers") or info.get("http_headers"))
+    if fallback_url and _is_progressive_media_candidate(fallback_url):
+        return fallback_url, {}
+    return "", {}
+
+
+def _probe_remote_stream_head(stream_url: str, headers: dict[str, str] | None = None) -> dict | None:
+    """Safely probe a public progressive media URL for Content-Type and Content-Length."""
+    if not _is_progressive_media_candidate(stream_url):
+        return None
+    safe_url = _resolve_safe_web_url(stream_url)
+    req_headers = _sanitize_stream_headers(headers)
+    req_headers.setdefault("User-Agent", f"Mozilla/5.0 Petik-Stream-Probe/{APP_VERSION}")
+    opener = urllib.request.build_opener(_SafeWebRedirectHandler())
+    resp = None
+    try:
+        try:
+            req = urllib.request.Request(safe_url, headers=req_headers, method="HEAD")
+            resp = opener.open(req, timeout=15)
+        except urllib.error.HTTPError as exc:
+            if exc.code in (405, 501):
+                range_headers = dict(req_headers)
+                range_headers["Range"] = "bytes=0-0"
+                req = urllib.request.Request(safe_url, headers=range_headers, method="GET")
+                resp = opener.open(req, timeout=15)
+            else:
+                return None
+        status = int(getattr(resp, "status", getattr(resp, "code", 200)) or 200)
+        if status >= 400:
+            return None
+        raw_ct = (resp.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        if raw_ct.startswith("text/") or raw_ct in ("application/json", "application/javascript", "application/xhtml+xml"):
+            return None
+        content_length = 0
+        cr = resp.headers.get("Content-Range") or ""
+        cr_match = re.search(r"/(\d+)\s*$", cr)
+        if cr_match:
+            content_length = int(cr_match.group(1))
+        else:
+            cl = (resp.headers.get("Content-Length") or "").strip()
+            if cl.isdigit():
+                content_length = int(cl)
+        final_url = str(getattr(resp, "geturl", lambda: safe_url)() or safe_url)
+        if final_url != safe_url:
+            _assert_public_host_dns(final_url)
+        media_path = (urlparse(final_url).path or "").lower()
+        if not raw_ct or raw_ct in ("application/octet-stream", "binary/octet-stream"):
+            if media_path.endswith(".webm"):
+                content_type = "video/webm"
+            elif media_path.endswith(".mov"):
+                content_type = "video/quicktime"
+            elif media_path.endswith(".mkv"):
+                content_type = "video/x-matroska"
+            else:
+                content_type = "video/mp4"
+        else:
+            content_type = raw_ct
+        return {
+            "url": final_url,
+            "headers": req_headers,
+            "content_type": content_type,
+            "content_length": content_length,
+            "accept_ranges": resp.headers.get("Accept-Ranges") or "bytes",
+        }
+    except Exception:
+        return None
+    finally:
+        if resp is not None:
+            try:
+                resp.close()
+            except Exception:
+                pass
+
+
 def _extract_audio_from_remote_web_url(
     stream_url: str,
     job_dir: Path,
@@ -7136,8 +7263,38 @@ def _download_media_impl(url: str, mode: str, quality: str, reuse_info: dict | N
                     )
                     if extracted_remote:
                         candidates = [extracted_remote]
+            probed_stream = None
+            if not candidates and mode == "video" and platform == "web":
+                video_stream_url, video_stream_headers = _pick_remote_web_video_source(info, fallback_url=url)
+                if video_stream_url:
+                    probed_stream = _probe_remote_stream_head(video_stream_url, headers=video_stream_headers)
+                    if (
+                        probed_stream
+                        and output_format == "original"
+                        and quality in {"max", "best"}
+                    ):
+                        stream_len = int(probed_stream.get("content_length") or 0)
+                        if stream_len > DIRECT_STREAM_MAX_BYTES:
+                            raise RuntimeError(
+                                f"Ukuran berkas sumber ({stream_len // (1024 * 1024)} MB) melebihi batas streaming langsung ({DIRECT_STREAM_MAX_MB} MB)."
+                            )
+                        ct = str(probed_stream.get("content_type") or "video/mp4").lower()
+                        ext_map = {
+                            "video/webm": "webm",
+                            "video/quicktime": "mov",
+                            "video/x-matroska": "mkv",
+                            "video/mp4": "mp4",
+                        }
+                        inferred_ext = ext_map.get(ct) or str(info.get("ext") or "mp4").lstrip(".") or "mp4"
+                        stream_filename = _safe_filename(info, inferred_ext)
+                        shutil.rmtree(job_dir, ignore_errors=True)
+                        stream_info = dict(info) if isinstance(info, dict) else {}
+                        stream_info["_petik_direct_stream"] = probed_stream
+                        return None, stream_filename, stream_info
             if not candidates:
                 est_size = _info_estimated_filesize(info)
+                if not est_size and probed_stream:
+                    est_size = int(probed_stream.get("content_length") or 0)
                 if est_size and est_size > effective_max_bytes:
                     raise RuntimeError(
                         f"Ukuran berkas sumber ({est_size // (1024 * 1024)} MB) melebihi batas server ({effective_max_mb} MB)."
@@ -7253,6 +7410,26 @@ def _store_file(path: Path, filename: str) -> str:
     expiry = time.time() + FILE_TTL_SECONDS
     with state_lock:
         active_files[token] = (path, filename, expiry)
+    return token
+
+
+def _store_stream(stream_meta: dict, filename: str) -> str:
+    token = secrets.token_urlsafe(24)
+    expiry = time.time() + FILE_TTL_SECONDS
+    entry = {
+        "url": str(stream_meta.get("url") or ""),
+        "headers": _sanitize_stream_headers(stream_meta.get("headers")),
+        "content_type": str(stream_meta.get("content_type") or "video/mp4"),
+        "content_length": int(stream_meta.get("content_length") or 0),
+        "accept_ranges": str(stream_meta.get("accept_ranges") or "bytes"),
+        "filename": str(filename or "video.mp4"),
+        "expiry": expiry,
+    }
+    with state_lock:
+        if len(active_streams) >= 128:
+            oldest = min(active_streams.items(), key=lambda item: float(item[1].get("expiry") or 0))[0]
+            active_streams.pop(oldest, None)
+        active_streams[token] = entry
     return token
 
 
@@ -7457,6 +7634,21 @@ def _run_download(url: str, platform: str, mode: str, quality: str, request: Req
     _set_download_progress(url, mode, "preparing")
     try:
         path, filename, info = _download_media(url, mode, quality, output_format=output_format, audio_quality=audio_quality)
+        if path is None and isinstance(info, dict) and info.get("_petik_direct_stream"):
+            stream_meta = info["_petik_direct_stream"]
+            token = _store_stream(stream_meta, filename)
+            _set_download_progress(url, mode, "ready", 100.0)
+            return {
+                "status": "tunnel",
+                "url": f"{_base_url(request)}/api/file/{token}",
+                "filename": filename,
+                "service": platform,
+                "title": info.get("title"),
+                "quality": quality,
+                "streamed": True,
+                "sizeBytes": int(stream_meta.get("content_length") or 0),
+                "maxBytes": DIRECT_STREAM_MAX_BYTES,
+            }
         token = _store_file(path, filename)
         _set_download_progress(url, mode, "ready", 100.0)
         return {
@@ -8363,10 +8555,110 @@ def _expired_file_response(request: Request, message: str, status_code: int):
     )
 
 
+def _build_content_disposition(filename: str, fallback: str = "petik-media") -> str:
+    safe_name = re.sub(r'[\\/\r\n";]+', "_", str(filename or fallback)).strip(" .") or fallback
+    ascii_name = safe_name.encode("ascii", "ignore").decode("ascii") or fallback
+    quoted_ascii = ascii_name.replace("\\", "_").replace('"', "_")
+    encoded_name = urllib.parse.quote(safe_name, safe="")
+    return "attachment; filename=\"" + quoted_ascii + "\"; filename*=UTF-8''" + encoded_name
+
+
 @app.get("/api/file/{token}")
 def download_file(token: str, request: Request):
     with state_lock:
         item = active_files.get(token)
+        stream_item = None if item else active_streams.get(token)
+    if stream_item:
+        if float(stream_item.get("expiry") or 0) <= time.time():
+            with state_lock:
+                active_streams.pop(token, None)
+            return _expired_file_response(request, "Berkas sudah kedaluwarsa.", 410)
+        stream_url = str(stream_item.get("url") or "")
+        headers = dict(stream_item.get("headers") or {})
+        range_header = request.headers.get("range")
+        if range_header:
+            headers["Range"] = range_header
+        upstream = None
+        closed_lock = threading.Lock()
+        upstream_closed = False
+
+        def close_upstream() -> None:
+            nonlocal upstream_closed
+            with closed_lock:
+                if upstream_closed:
+                    return
+                upstream_closed = True
+            try:
+                if upstream is not None:
+                    upstream.close()
+            except Exception:
+                pass
+
+        try:
+            _assert_public_host_dns(stream_url)
+            req = urllib.request.Request(stream_url, headers=headers, method="GET")
+            opener = urllib.request.build_opener(_SafeWebRedirectHandler())
+            try:
+                upstream = opener.open(req, timeout=30)
+            except urllib.error.HTTPError as exc:
+                upstream = exc
+            status = int(getattr(upstream, "status", getattr(upstream, "code", 200)) or 200)
+            if status >= 400:
+                close_upstream()
+                return _expired_file_response(request, "Sumber media tidak dapat diakses saat streaming unduhan.", 502)
+            raw_ct = (upstream.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if raw_ct.startswith("text/") or raw_ct in ("application/json", "application/javascript", "application/xhtml+xml"):
+                close_upstream()
+                return _expired_file_response(request, "Sumber media mengembalikan respons bukan video.", 502)
+            content_type = raw_ct if (raw_ct and raw_ct not in ("application/octet-stream", "binary/octet-stream")) else str(stream_item.get("content_type") or "video/mp4")
+            disposition = _build_content_disposition(str(stream_item.get("filename") or "video.mp4"))
+            response_headers = {
+                "Content-Disposition": disposition,
+                "Content-Type": content_type,
+                "Accept-Ranges": upstream.headers.get("Accept-Ranges") or str(stream_item.get("accept_ranges") or "bytes"),
+                "Cache-Control": "private, no-store, max-age=0",
+                "X-Content-Type-Options": "nosniff",
+                "Pragma": "no-cache",
+                "Cross-Origin-Resource-Policy": "cross-origin",
+                "X-Petik-Streamed": "1",
+            }
+            for key in ("Content-Length", "Content-Range"):
+                val = upstream.headers.get(key)
+                if val:
+                    response_headers[key] = val
+
+            def stream_chunks():
+                sent_bytes = 0
+                started_at = time.monotonic()
+                try:
+                    while True:
+                        if sent_bytes >= DIRECT_STREAM_MAX_BYTES or (time.monotonic() - started_at) >= DIRECT_STREAM_MAX_SECONDS:
+                            break
+                        chunk = upstream.read(256 * 1024)
+                        if not chunk:
+                            break
+                        remaining = DIRECT_STREAM_MAX_BYTES - sent_bytes
+                        if len(chunk) > remaining:
+                            chunk = chunk[:remaining]
+                        sent_bytes += len(chunk)
+                        yield chunk
+                finally:
+                    close_upstream()
+
+            bg_task = None
+            try:
+                from starlette.background import BackgroundTask
+                bg_task = BackgroundTask(close_upstream)
+            except Exception:
+                bg_task = None
+            if bg_task is not None:
+                return StreamingResponse(stream_chunks(), status_code=status, headers=response_headers, media_type=None, background=bg_task)
+            return StreamingResponse(stream_chunks(), status_code=status, headers=response_headers, media_type=None)
+        except Exception as exc:
+            close_upstream()
+            _log_sanitized_error("stream-file", exc)
+            return _expired_file_response(request, "Gagal mengalirkan berkas dari sumber media.", 502)
+
     if not item:
         return _expired_file_response(request, "Berkas sudah kedaluwarsa atau tautan tidak valid.", 404)
     path, filename, expiry = item
@@ -8380,11 +8672,7 @@ def download_file(token: str, request: Request):
     # Explicit attachment header is important for cross-origin links on iOS:
     # the HTML download attribute may be ignored for a different origin, while
     # Content-Disposition remains the browser's authoritative download signal.
-    safe_name = re.sub(r'[\\/\r\n";]+', "_", str(filename or path.name)).strip(" .") or path.name
-    ascii_name = safe_name.encode("ascii", "ignore").decode("ascii") or "petik-media"
-    quoted_ascii = ascii_name.replace("\\", "_").replace('"', "_")
-    encoded_name = urllib.parse.quote(safe_name, safe="")
-    disposition = "attachment; filename=\"" + quoted_ascii + "\"; filename*=UTF-8''" + encoded_name
+    disposition = _build_content_disposition(str(filename or path.name), path.name)
     return FileResponse(
         path,
         media_type=media_type,
