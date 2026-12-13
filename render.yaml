@@ -31,7 +31,7 @@ services:
       - key: SOCIAL_MAX_DURATION_SECONDS
         value: "3600"
       - key: SOCIAL_MAX_CONCURRENT_DOWNLOADS
-        value: "1"
+        value: "2"
       - key: SOCIAL_TRANSCODE_TIMEOUT_SECONDS
         value: "240"
       - key: FILE_TTL_SECONDS

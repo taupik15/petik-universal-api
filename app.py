@@ -135,7 +135,7 @@ def _role_limits(role: str, environ: dict[str, str] | None = None) -> dict[str, 
             "max_file_mb": max_file_mb,
             "max_audio_mb": min(max_file_mb, _read_env_int(env, "SOCIAL_MAX_AUDIO_MB", 400, 1, 4096)),
             "max_duration_seconds": _read_env_int(env, "SOCIAL_MAX_DURATION_SECONDS", 3600, 60, 43200),
-            "max_concurrent_downloads": _read_env_int(env, "SOCIAL_MAX_CONCURRENT_DOWNLOADS", 1, 1, 4),
+            "max_concurrent_downloads": _read_env_int(env, "SOCIAL_MAX_CONCURRENT_DOWNLOADS", 2, 1, 4),
             "transcode_timeout_seconds": _read_env_int(env, "SOCIAL_TRANSCODE_TIMEOUT_SECONDS", 240, 60, 1800),
         }
     max_file_mb = _read_env_int(env, "MAX_FILE_MB", 140, 1, 8192)
@@ -442,6 +442,16 @@ def _memory_snapshot() -> dict:
     except (OSError, ValueError):
         pass
     return {"currentMB": mb(current), "limitMB": mb(limit), "peakMB": mb(peak), "oomKillCount": oom_kill}
+
+
+def _memory_pressure_high(threshold: float = 0.80) -> bool:
+    """True when container cgroup memory usage reaches threshold (default 80%) of its limit."""
+    snap = _memory_snapshot()
+    cur = snap.get("currentMB")
+    lim = snap.get("limitMB")
+    if not isinstance(cur, (int, float)) or not isinstance(lim, (int, float)) or lim <= 0:
+        return False
+    return (cur / lim) >= threshold
 
 
 def _log_memory(label: str) -> None:
@@ -7871,6 +7881,11 @@ def _public_health_payload() -> dict:
             "inspectSlots": INSPECT_MAX_CONCURRENT,
             "inspectSlotsAvailable": max(0, int(getattr(inspect_slots, "_value", INSPECT_MAX_CONCURRENT))),
             "previewSlots": PREVIEW_MAX_CONCURRENT,
+            "capacityState": (
+                "high_memory"
+                if _memory_pressure_high()
+                else ("busy" if max(0, int(getattr(download_slots, "_value", MAX_CONCURRENT))) <= 0 else "ok")
+            ),
             "note": "Inspeksi metadata memakai slot terpisah dan tidak mengurangi kapasitas unduhan.",
         },
         "engine": "yt-dlp+gallery-dl+ffmpeg+pot-providers",
