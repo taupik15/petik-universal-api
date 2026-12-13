@@ -19,7 +19,7 @@ services:
       - key: ALLOWED_ORIGINS
         value: "https://taupikh1.github.io,https://taupik15.github.io"
       - key: YOUTUBE_MAX_FILE_MB
-        value: "200"
+        value: "1024"
       - key: YOUTUBE_MAX_DURATION_SECONDS
         value: "7200"
       - key: YOUTUBE_MAX_CONCURRENT_DOWNLOADS
@@ -37,7 +37,7 @@ services:
       - key: FILE_TTL_SECONDS
         value: "600"
       - key: MAX_TEMP_TOTAL_MB
-        value: "350"
+        value: "1200"
       - key: RATE_LIMIT_COUNT
         value: "40"
       - key: RATE_LIMIT_WINDOW_SECONDS
