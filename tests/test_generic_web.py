@@ -468,6 +468,21 @@ class GenericWebTests(unittest.TestCase):
         picked_url, _ = api._pick_remote_web_video_source(mp4_info)
         self.assertEqual(picked_url, "https://pixeldrain.com/api/file/wdnE1vye")
 
+    def test_social_default_concurrency_and_public_capacity_state(self):
+        self.assertEqual(api._role_limits("social", {})["max_concurrent_downloads"], 2)
+        self.assertEqual(api._role_limits("youtube", {})["max_concurrent_downloads"], 1)
+        orig_mem = api._memory_pressure_high
+        try:
+            api._memory_pressure_high = lambda threshold=0.80: True
+            pub = api._public_health_payload()
+            self.assertEqual(pub["requestCapacity"]["capacityState"], "high_memory")
+            self.assertNotIn("memory", pub)
+            api._memory_pressure_high = lambda threshold=0.80: False
+            pub2 = api._public_health_payload()
+            self.assertIn(pub2["requestCapacity"]["capacityState"], {"ok", "busy"})
+        finally:
+            api._memory_pressure_high = orig_mem
+
 
 if __name__ == "__main__":
     unittest.main()
