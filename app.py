@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import gc
 import copy
 import base64
 import binascii
@@ -48,7 +49,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from yt_dlp import YoutubeDL
 
-APP_VERSION = "1.33.10"
+APP_VERSION = "1.33.11"
 MAX_GALLERY_ITEMS = max(1, min(30, int(os.getenv("MAX_GALLERY_ITEMS", "20"))))
 MAX_GALLERY_SOURCE_ITEMS = MAX_GALLERY_ITEMS * 2  # Mixed carousels can contain video entries between photos.
 MAX_GALLERY_FILE_BYTES = int(os.getenv("MAX_GALLERY_FILE_MB", "20")) * 1024 * 1024
@@ -2162,9 +2163,9 @@ def _refresh_youtube_provider_diagnostics(provider: dict) -> None:
 
 
 def _youtube_client_candidates(
-    provider_ready: bool, preferred: str | None = None, wpc_ready: bool = False
+    provider_ready: bool, preferred: str | None = None, wpc_ready: bool = False, *, allow_cookies: bool = True
 ) -> list[str]:
-    if _youtube_cookie_configured():
+    if allow_cookies and _youtube_cookie_configured():
         # Cookie-authenticated sessions work reliably with web_creator/tv_simply/web/web_safari/tv;
         # keep them ahead of tv_samsung (which is primarily an anonymous client).
         candidates = ["web_creator", "tv_simply", "web", "web_safari", "tv"]
@@ -2227,6 +2228,7 @@ def _youtube_should_fallback(exc: Exception | str) -> bool:
         "requested format is not available", "no downloadable formats", "no playable formats", "sabr", "hls", "m3u8",
         "tidak mengembalikan format", "format yang dapat diunduh", "format non-hls", "berkas media tidak terbentuk",
         "n challenge", "challenge solving failed", "js challenge", "not embeddable", "embedding disabled", "video unavailable", "this video is not available",
+        "the page needs to be reloaded", "page needs to be reloaded",
     ))
 
 
@@ -2260,7 +2262,7 @@ def _youtube_info_has_downloadable_formats(
     return False
 
 
-def _yt_common_options(platform: str | None = None, youtube_client: str | None = None) -> dict:
+def _yt_common_options(platform: str | None = None, youtube_client: str | None = None, *, use_cookies: bool = True) -> dict:
     options = {
         "noplaylist": True,
         "quiet": True,
@@ -2321,7 +2323,7 @@ def _yt_common_options(platform: str | None = None, youtube_client: str | None =
             options["proxy"] = proxy
         elif os.getenv("YOUTUBE_FORCE_IPV4", "1").strip() == "1":
             options["source_address"] = "0.0.0.0"
-        cookie_file = _youtube_cookies_file()
+        cookie_file = _youtube_cookies_file() if use_cookies else None
         if cookie_file:
             options["cookiefile"] = cookie_file
         if YOUTUBE_SLEEP_INTERVAL_REQUESTS > 0:
@@ -3507,9 +3509,55 @@ def _extract_info_impl(url: str) -> dict:
                 if _youtube_botcheck_exhausted(failure_codes):
                     _update_youtube_diagnostics(fallbackStopReason="botcheck_limit_reached")
                     break
+                if (
+                    _youtube_cookie_configured()
+                    and len(failure_codes) >= 2
+                    and all(fc in {"no_downloadable_formats", "extractor_error", "login_required"} for fc in failure_codes[-2:])
+                ):
+                    # Stale/rotated cookies fail across every cookie client; jump straight to
+                    # the cookieless pass instead of burning RAM across 5+ Deno/yt-dlp retries.
+                    _update_youtube_diagnostics(fallbackStopReason="cookie_stale_early_fallback")
+                    gc.collect()
+                    break
                 if is_rate_limited or index >= len(clients) - 1 or not _youtube_should_fallback(exc):
                     break
+                gc.collect()
                 _youtube_fallback_pause()
+        if info is None and _youtube_cookie_configured() and not any(item.endswith(":http_429") for item in failures):
+            anon_clients = _youtube_client_candidates(bool(provider.get("ready")), None, wpc_ready, allow_cookies=False)
+            for anon_idx, anon_client in enumerate(anon_clients):
+                _record_youtube_attempt(f"{anon_client}:anon", "attempting")
+                _update_youtube_diagnostics(lastStrategy=f"{anon_client}:anon")
+                options = _yt_common_options("youtube", anon_client, use_cookies=False)
+                diagnostic_logger = options.get("logger")
+                options.update({"skip_download": True, "extract_flat": False})
+                try:
+                    with YoutubeDL(options) as ydl:
+                        candidate = ydl.extract_info(url, download=False)
+                    if not candidate:
+                        raise RuntimeError("YouTube tidak mengembalikan informasi media.")
+                    if not _youtube_info_has_downloadable_formats(candidate):
+                        raise RuntimeError(f"YouTube client {anon_client} tidak mengembalikan format yang dapat diunduh.")
+                    candidate["_petik_youtube_cookieless"] = True
+                    info = candidate
+                    selected_client = anon_client
+                    _record_youtube_attempt(f"{anon_client}:anon", "success")
+                    _cache_youtube_client(url, anon_client)
+                    break
+                except Exception as exc:
+                    last_exception = exc
+                    observed_429 = bool(getattr(diagnostic_logger, "http_429_seen", False))
+                    code = "http_429" if observed_429 else _youtube_error_code(exc)
+                    stage = "http_429" if observed_429 else getattr(diagnostic_logger, "last_stage", None)
+                    is_rate_limited = observed_429 or code == "http_429"
+                    if is_rate_limited:
+                        _activate_youtube_cooldown(anon_client, stage or "http_429")
+                    failures.append(f"{anon_client}_anon:{code}")
+                    _record_youtube_attempt(f"{anon_client}:anon", "failed", code, stage=stage)
+                    if is_rate_limited or anon_idx >= len(anon_clients) - 1 or not _youtube_should_fallback(exc):
+                        break
+                    gc.collect()
+                    _youtube_fallback_pause()
         if info is None and not any(item.endswith(":http_429") for item in failures):
             ios_audio = _try_youtube_innertube_ios_audio(url)
             if ios_audio is not None:
@@ -7205,7 +7253,8 @@ def _download_media_impl(url: str, mode: str, quality: str, reuse_info: dict | N
                 (item for item in clients if item != "__reuse__"), "mweb")
         job_dir = Path(tempfile.mkdtemp(prefix="job-", dir=TEMP_ROOT))
         outtmpl = str(job_dir / "%(id)s.%(ext)s")
-        options = _yt_common_options(platform, client) if platform == "youtube" else _yt_common_options(platform)
+        use_yt_cookies = not bool((reuse_info or {}).get("_petik_youtube_cookieless"))
+        options = _yt_common_options(platform, client, use_cookies=use_yt_cookies) if platform == "youtube" else _yt_common_options(platform)
         diagnostic_logger = options.get("logger") if platform == "youtube" else None
         if platform == "youtube" and client == "web_safari_hls" and mode == "video":
             # Keep the user's requested height and avoid silent video-only streams.
