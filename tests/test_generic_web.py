@@ -26,7 +26,7 @@ class GenericWebTests(unittest.TestCase):
         api.SERVICE_ROLE = self._orig_role
 
     def test_version_and_services(self):
-        self.assertEqual(api.APP_VERSION, "1.33.9")
+        self.assertEqual(api.APP_VERSION, "1.33.10")
         self.assertIn("web", api.ALL_SERVICES)
 
     def test_public_web_url_accepted_on_social_and_all(self):
@@ -375,6 +375,98 @@ class GenericWebTests(unittest.TestCase):
             self.assertIn("melebihi batas server", str(ctx.exception))
         finally:
             api.YoutubeDL = orig_ydl
+
+    def test_oversized_pixeldrain_web_video_uses_zero_disk_direct_stream_tunnel(self):
+        api.SERVICE_ROLE = "social"
+        pixeldrain_info = {
+            "id": "wdnE1vye",
+            "title": "wdnE1vye",
+            "ext": "mp4",
+            "url": "https://pixeldrain.com/api/file/wdnE1vye",
+        }
+
+        class FakeYdl:
+            def __init__(self, opts):
+                self.opts = opts
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def extract_info(self, url, download=True):
+                # Simulates yt-dlp skipping download because file > max_filesize (140 MB)
+                return dict(pixeldrain_info)
+
+        orig_ydl = api.YoutubeDL
+        orig_probe = api._probe_remote_stream_head
+        api.YoutubeDL = FakeYdl
+        api._probe_remote_stream_head = lambda stream_url, headers=None: {
+            "url": stream_url,
+            "headers": {"User-Agent": "Petik-Test"},
+            "content_type": "video/mp4",
+            "content_length": 430 * 1024 * 1024,
+            "accept_ranges": "bytes",
+        }
+        try:
+            path, filename, info = api._download_media_impl(
+                "https://pixeldrain.com/u/wdnE1vye", "video", "max", output_format="original"
+            )
+            self.assertIsNone(path)
+            self.assertTrue(filename.endswith(".mp4"))
+            self.assertIn("_petik_direct_stream", info)
+            self.assertEqual(info["_petik_direct_stream"]["content_length"], 430 * 1024 * 1024)
+            token = api._store_stream(info["_petik_direct_stream"], filename)
+            self.assertIn(token, api.active_streams)
+            api.active_streams.pop(token, None)
+        finally:
+            api.YoutubeDL = orig_ydl
+            api._probe_remote_stream_head = orig_probe
+
+    def test_oversized_pixeldrain_video_with_transcode_reports_honest_size_limit(self):
+        api.SERVICE_ROLE = "social"
+        pixeldrain_info = {
+            "id": "wdnE1vye",
+            "title": "wdnE1vye",
+            "ext": "mp4",
+            "url": "https://pixeldrain.com/api/file/wdnE1vye",
+        }
+
+        class FakeYdl:
+            def __init__(self, opts):
+                self.opts = opts
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def extract_info(self, url, download=True):
+                return dict(pixeldrain_info)
+
+        orig_ydl = api.YoutubeDL
+        orig_probe = api._probe_remote_stream_head
+        api.YoutubeDL = FakeYdl
+        api._probe_remote_stream_head = lambda stream_url, headers=None: {
+            "url": stream_url,
+            "headers": {},
+            "content_type": "video/mp4",
+            "content_length": 430 * 1024 * 1024,
+            "accept_ranges": "bytes",
+        }
+        try:
+            with self.assertRaises(RuntimeError) as ctx:
+                api._download_media_impl(
+                    "https://pixeldrain.com/u/wdnE1vye", "video", "720", output_format="original"
+                )
+            self.assertIn("melebihi batas server", str(ctx.exception))
+            self.assertNotIn("berkas media tidak terbentuk", str(ctx.exception))
+        finally:
+            api.YoutubeDL = orig_ydl
+            api._probe_remote_stream_head = orig_probe
+
+    def test_pick_remote_web_video_source_rejects_hls_and_dash(self):
+        hls_info = {"url": "https://cdn.example.com/live/index.m3u8", "protocol": "m3u8_native"}
+        self.assertEqual(api._pick_remote_web_video_source(hls_info), ("", {}))
+        mp4_info = {"url": "https://pixeldrain.com/api/file/wdnE1vye", "protocol": "https"}
+        picked_url, _ = api._pick_remote_web_video_source(mp4_info)
+        self.assertEqual(picked_url, "https://pixeldrain.com/api/file/wdnE1vye")
 
 
 if __name__ == "__main__":
