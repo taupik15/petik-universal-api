@@ -56,15 +56,52 @@ slot_dir() {
   if [ -s "$f" ]; then cut -d' ' -f2- "$f"; else echo "$ROOT/$1"; fi
 }
 
+pool_lock() {
+  lock_dir="$ROOT/.pool.lock"
+  tries=0
+  while ! mkdir "$lock_dir" 2>/dev/null; do
+    tries=$((tries + 1))
+    if [ "$tries" -ge 50 ]; then
+      l_age=$(( $(now) - $(stat -c %Y "$lock_dir" 2>/dev/null || echo 0) ))
+      if [ "$l_age" -ge 30 ]; then
+        rmdir "$lock_dir" 2>/dev/null || rm -rf "$lock_dir" 2>/dev/null || true
+      fi
+      tries=0
+    fi
+    sleep 0.2 2>/dev/null || sleep 1
+  done
+}
+
+pool_unlock() {
+  rmdir "$ROOT/.pool.lock" 2>/dev/null || true
+}
+
+cap_log() {
+  f="$1"
+  [ -f "$f" ] || return 0
+  sz="$(wc -c < "$f" 2>/dev/null || echo 0)"
+  if [ "$sz" -gt 65536 ]; then
+    tail -n 200 "$f" > "$f.tmp.$$" 2>/dev/null && mv "$f.tmp.$$" "$f" 2>/dev/null || rm -f "$f.tmp.$$"
+  fi
+}
+
 pool_replace_or_add() {
   # $1 = URL lama, $2 = URL baru
+  pool_lock
   tmp="$POOL.rot.$$"
+  rc=0
   if [ -f "$POOL" ] && grep -qxF "$1" "$POOL" 2>/dev/null; then
-    sed "s#^$1\$#$2#" "$POOL" > "$tmp" || { rm -f "$tmp"; return 1; }
+    sed "s#^$1\$#$2#" "$POOL" > "$tmp" || rc=1
   else
-    { [ -f "$POOL" ] && cat "$POOL"; echo "$2"; } > "$tmp" || { rm -f "$tmp"; return 1; }
+    { [ -f "$POOL" ] && cat "$POOL"; echo "$2"; } > "$tmp" || rc=1
   fi
-  mv "$tmp" "$POOL"
+  if [ "$rc" -eq 0 ]; then
+    mv "$tmp" "$POOL" || rc=1
+  else
+    rm -f "$tmp"
+  fi
+  pool_unlock
+  return "$rc"
 }
 
 start_new_tunnel() {
@@ -120,6 +157,9 @@ rotate_slot() {
   old_dir="$(slot_dir "$slot")"
   home_port=$((BASE + slot))
   if [ "$old_port" = "$home_port" ]; then new_port=$((home_port + SPARE_OFFSET)); else new_port=$home_port; fi
+  cap_log "/tmp/petik-wgcf-rot.log"
+  cap_log "/tmp/petik-warp-rotate.log"
+  cap_log "/tmp/petik-wireproxy-rot-${old_port}.log"
   new_dir="$ROOT/$slot-g$(now)"
   log "rotasi slot $slot ($reason): port $old_port -> $new_port"
   if start_new_tunnel "$new_dir" "$new_port"; then

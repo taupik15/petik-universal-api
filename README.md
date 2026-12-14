@@ -1,4 +1,4 @@
-# Petik Universal Extractor API (`v1.33.9`)
+# Petik Universal Extractor API (`v1.33.11`)
 
 Backend ringan berbasis FastAPI + `yt-dlp` + `gallery-dl` + `ffmpeg` untuk **Petik Downloader** dan **VideoPlayer Vocal Remover** di Render Free (512 MB RAM).
 
@@ -10,7 +10,7 @@ Satu repositori ini dipakai oleh dua service Render:
 
 ## Endpoint Utama
 
-- `GET /` & `GET /health` — status layanan ringan bebas probe (versi `1.33.9`), limit unduhan, dan kapabilitas publik.
+- `GET /` & `GET /health` — status layanan ringan bebas probe (versi `1.33.11`), limit unduhan, dan kapabilitas publik.
 - `GET /api/diagnostics/health` (atau `GET /health?detail=1`) — diagnostik detail khusus admin (mewajibkan `X-Petik-Admin-Token` / `X-Petik-Restart-Token`).
 - `POST /api/inspect` — membaca metadata, opsi kualitas video/audio, dan URL preview.
 - `POST /api/download` & `POST /` — mengunduh video/audio dan mengembalikan tautan token sementara `/api/file/{token}` (TTL default 10 menit).
@@ -42,7 +42,7 @@ Satu repositori ini dipakai oleh dua service Render:
   - `start.sh` mengekspor `YOUTUBE_WARP_ACTIVE=1` bila slot mana pun berhasil dan selalu menyalakan `warp_rotate.sh`; `warp_rotate.sh` memakai jeda awal 20 detik serta pelacakan `LAST_ROTATE` per-slot.
 - **Keamanan & Proteksi Abuse Publik**:
   - Fail-closed HTTP 503 pada `/api/youtube/restart` dan `/api/diagnostics/health` bila `YOUTUBE_RESTART_TOKEN` kosong; `GET /health` ringan tanpa probe sinkron atau kebocoran konfigurasi internal.
-  - `/api/diagnostics/youtube-network` read-only (tidak memicu global cooldown) dan dilindungi token admin bila dikonfigurasi.
+  - `/api/diagnostics/youtube-network` read-only (tidak memicu global cooldown) dan bersifat fail-closed wajib token admin (HTTP 503 bila belum dikonfigurasi, HTTP 403 bila salah).
   - SSRF & Open Proxy hardening: `enable_file_urls: False` pada `yt-dlp`, pra-validasi redirect `_SafeWebRedirectHandler` untuk `platform == "web"`, penolakan upstream `status >= 400` + batas stream di `/api/preview`, batas ukuran body POST 64 KB (HTTP 413), guard `MUSIC_LINK_PLATFORMS` pada `POST /`, dukungan `TRUSTED_PROXY_HOPS`, isolasi diagnostik Reddit per-request, dan non-root `USER petik` di `Dockerfile` & `Dockerfile.wpc`.
 - **Stabilitas Render Free 512 MB RAM & Disk**:
   - Default aman: `YOUTUBE_MAX_CONCURRENT_DOWNLOADS=1`, `SOCIAL_MAX_CONCURRENT_DOWNLOADS=1`, `INSPECT_MAX_CONCURRENT=2`, `PREVIEW_MAX_CONCURRENT=3`, `YOUTUBE_MAX_FILE_MB=200`, `FILE_TTL_SECONDS=600`, `BGUTIL_MAX_HEAP_MB=128`, `MAX_TEMP_TOTAL_MB=350` (dengan eviksi LRU `active_files`), batas `preview_cache` (128) & `DOWNLOAD_PROGRESS` (256), batas baca HTML 3 MB, serta `uvicorn --limit-concurrency 24 --timeout-keep-alive 15`.

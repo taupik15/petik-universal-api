@@ -624,36 +624,30 @@ def _youtube_proxy() -> str | None:
     return (healthy or pool)[0]
 
 
-WARP_STATE_DIR = Path(os.getenv("WARP_STATE_DIR", "/tmp/warp") or "/tmp/warp")
+
+from petik_core.host_security import _is_trusted_public_host
+from petik_core.ops_diag import (
+    _OPS_DIAG_LOCK,
+    _OPS_DIAG_MAX,
+    _OPS_DIAG_RING,
+    _OPS_LOGGER,
+    _get_ops_diag_recent,
+    _log_ops_exception,
+    _sanitize_ops_message,
+)
+from petik_core.warp import (
+    WARP_STATE_DIR,
+    _warp_rotation_status as _core_warp_rotation_status,
+    _warp_signal as _core_warp_signal,
+)
 
 
 def _warp_signal(name: str) -> None:
-    """Touch a small marker file read by warp_rotate.sh (v1.20). Never raises."""
-    if os.getenv("YOUTUBE_WARP_ACTIVE") != "1":
-        return
-    try:
-        WARP_STATE_DIR.mkdir(parents=True, exist_ok=True)
-        (WARP_STATE_DIR / name).touch()
-    except OSError:
-        pass
+    _core_warp_signal(name, state_dir=WARP_STATE_DIR)
 
 
 def _warp_rotation_status() -> dict:
-    enabled = os.getenv("YOUTUBE_WARP_ACTIVE") == "1" and os.getenv("WARP_ROTATE_ENABLED", "1") != "0"
-    status: dict = {"enabled": False}
-    if not enabled:
-        return status
-    status = {"enabled": True, "rotations": 0, "failures": 0}
-    try:
-        data = json.loads((WARP_STATE_DIR / "rotate-status.json").read_text(encoding="utf-8"))
-        if isinstance(data, dict):
-            for key in ("intervalSeconds", "minGapSeconds", "graceSeconds", "rotations", "failures",
-                        "lastRotationEpoch", "lastFailureEpoch"):
-                if isinstance(data.get(key), int):
-                    status[key] = data[key]
-    except (OSError, ValueError):
-        pass
-    return status
+    return _core_warp_rotation_status(state_dir=WARP_STATE_DIR)
 
 
 def _burn_youtube_proxy(proxy: str | None) -> None:
@@ -666,8 +660,8 @@ def _burn_youtube_proxy(proxy: str | None) -> None:
         _warp_signal(f"rotate-{match.group(1)}")
     try:
         _bgutil_invalidate_tokens()
-    except Exception:
-        pass
+    except Exception as exc:
+        _log_ops_exception("bgutil.invalidate", exc)
 
 
 def _youtube_proxy_health() -> dict:
@@ -864,8 +858,19 @@ def _base_url(request: Request) -> str:
     configured = os.getenv("RENDER_EXTERNAL_URL") or os.getenv("PUBLIC_BASE_URL")
     if configured:
         return configured.rstrip("/")
-    raw_host = (request.headers.get("x-forwarded-host") or request.headers.get("host") or str(request.url.netloc)).split(",", 1)[0].strip()
-    host = re.sub(r"[^A-Za-z0-9.\-:\[\]]+", "", raw_host) or str(request.url.netloc)
+    fallback_netloc = re.sub(r"[^A-Za-z0-9.\-:\[\]]+", "", str(request.url.netloc or ""))
+    candidates = [
+        (request.headers.get("x-forwarded-host") or "").split(",", 1)[0].strip(),
+        (request.headers.get("host") or "").split(",", 1)[0].strip(),
+    ]
+    host = ""
+    for raw_host in candidates:
+        cleaned = re.sub(r"[^A-Za-z0-9.\-:\[\]]+", "", raw_host)
+        if cleaned and _is_trusted_public_host(cleaned, fallback_netloc):
+            host = cleaned
+            break
+    if not host:
+        host = fallback_netloc or "localhost"
     raw_proto = request.headers.get("x-forwarded-proto", "https").split(",", 1)[0].strip().lower()
     proto = raw_proto if raw_proto in {"http", "https"} else "https"
     return f"{proto}://{host}".rstrip("/")
@@ -1328,8 +1333,8 @@ def _bgutil_provider_status() -> dict:
                 server_version = str(payload.get("version"))[:40]
                 server_uptime = payload.get("server_uptime")
                 server_available = True
-        except Exception:
-            pass
+        except Exception as exc:
+            _log_ops_exception("bgutil.ping", exc)
         try:
             request = urllib.request.Request(
                 f"{telemetry_url}/stats",
@@ -1341,8 +1346,8 @@ def _bgutil_provider_status() -> dict:
             if isinstance(candidate, dict) and required.issubset(candidate):
                 telemetry = candidate
                 telemetry_available = True
-        except Exception:
-            pass
+        except Exception as exc:
+            _log_ops_exception("bgutil.telemetry", exc)
 
     plugin_matches = plugin_version == BGUTIL_PROVIDER_VERSION
     server_matches = server_version == BGUTIL_PROVIDER_VERSION
@@ -2500,6 +2505,37 @@ def _try_youtube_innertube_ios_audio(url: str) -> dict | None:
     }
 
 
+def _safe_public_httpx_get(
+    url: str,
+    *,
+    headers: dict | None = None,
+    params: dict | None = None,
+    timeout: float = 10.0,
+    max_redirects: int = 4,
+):
+    """Perform httpx.get with manual redirect validation to block SSRF to loopback/private hosts."""
+    current = url
+    current_params = params
+    for _ in range(max_redirects + 1):
+        _validate_public_web_url_static(urlparse(current))
+        kwargs: dict = {"timeout": timeout, "follow_redirects": False}
+        if headers is not None:
+            kwargs["headers"] = headers
+        if current_params is not None:
+            kwargs["params"] = current_params
+        resp = httpx.get(current, **kwargs)
+        current_params = None
+        if getattr(resp, "status_code", 0) in (301, 302, 303, 307, 308):
+            resp_headers = getattr(resp, "headers", None) or {}
+            location = resp_headers.get("location") or resp_headers.get("Location")
+            if not location:
+                raise ValueError("Pengalihan upstream tidak memiliki tujuan.")
+            current = urljoin(current, str(location))
+            continue
+        return resp
+    raise ValueError("Terlalu banyak pengalihan pada layanan fallback.")
+
+
 def _try_youtube_piped_fallback(url: str) -> dict | None:
     """Last-resort YouTube fallback via public Piped API instances (non-Render IP)
     when yt-dlp and Innertube IOS both hit datacenter anti-bot blocks."""
@@ -2515,11 +2551,10 @@ def _try_youtube_piped_fallback(url: str) -> dict | None:
     bases = [b.strip().rstrip("/") for b in raw_bases.split(",") if b.strip().startswith("https://")]
     for base in bases[:3]:
         try:
-            resp = httpx.get(
+            resp = _safe_public_httpx_get(
                 f"{base}/streams/{video_id}",
                 headers={"User-Agent": "Petik/1.33", "Accept": "application/json"},
                 timeout=10.0,
-                follow_redirects=True,
             )
             if resp.status_code != 200:
                 continue
@@ -2595,7 +2630,7 @@ def _try_vxtwitter_extract(url: str) -> dict | None:
     ]
     for ep in endpoints:
         try:
-            resp = httpx.get(ep, headers={"User-Agent": "Petik/1.33"}, timeout=10.0, follow_redirects=True)
+            resp = _safe_public_httpx_get(ep, headers={"User-Agent": "Petik/1.33"}, timeout=10.0)
             if resp.status_code != 200:
                 continue
             data = resp.json()
@@ -2647,12 +2682,11 @@ def _try_tikwm_extract(url: str) -> dict | None:
     if not _fallback_extractors_enabled():
         return None
     try:
-        resp = httpx.get(
+        resp = _safe_public_httpx_get(
             "https://www.tikwm.com/api/",
             params={"url": url, "hd": "1"},
             headers={"User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15"},
             timeout=12.0,
-            follow_redirects=True,
         )
         if resp.status_code != 200:
             return None
@@ -2719,11 +2753,10 @@ def _try_dailymotion_extract(url: str) -> dict | None:
     if not vid:
         return None
     try:
-        resp = httpx.get(
+        resp = _safe_public_httpx_get(
             f"https://www.dailymotion.com/player/metadata/video/{vid}",
             headers={"User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15"},
             timeout=10.0,
-            follow_redirects=True,
         )
         if resp.status_code != 200:
             return None
@@ -8267,13 +8300,12 @@ def preview_media(request: Request, url: str):
 def youtube_network_diagnostics(request: Request):
     """On-demand, read-only reachability probe; never mutates global YouTube cooldown."""
     global youtube_network_probe_last_monotonic
-    if _admin_token_expected() and not _has_valid_admin_token(request):
-        return _error(
-            "error.api.auth.forbidden",
-            "Endpoint diagnostik jaringan memerlukan token administrasi yang valid.",
-            403,
-            headers={"Cross-Origin-Resource-Policy": "cross-origin"},
-        )
+    denied = _require_admin_token(
+        request,
+        "Endpoint diagnostik jaringan dinonaktifkan karena token administrasi belum dikonfigurasi.",
+    )
+    if denied:
+        return denied
     if _rate_limited(_client_key(request)):
         return _error("error.api.rate.limit", "Terlalu banyak permintaan diagnostik.", 429)
     now = time.monotonic()

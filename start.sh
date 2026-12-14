@@ -48,6 +48,38 @@ WARP_BASE_PORT="${WARP_SOCKS_PORT:-40000}"
 WARP_POOL_SIZE="${WARP_POOL_SIZE:-2}"
 WARP_ROOT=/tmp/warp
 WARP_POOL_FILE="$WARP_ROOT/pool.txt"
+pool_lock() {
+  lock_dir="${1:-$WARP_ROOT}/.pool.lock"
+  tries=0
+  while ! mkdir "$lock_dir" 2>/dev/null; do
+    tries=$((tries + 1))
+    if [ "$tries" -ge 50 ]; then
+      # Recover stale lock older than 30s
+      l_age=$(( $(date +%s) - $(stat -c %Y "$lock_dir" 2>/dev/null || echo 0) ))
+      if [ "$l_age" -ge 30 ]; then
+        rmdir "$lock_dir" 2>/dev/null || rm -rf "$lock_dir" 2>/dev/null || true
+      fi
+      tries=0
+    fi
+    sleep 0.2 2>/dev/null || sleep 1
+  done
+}
+
+pool_unlock() {
+  rmdir "${1:-$WARP_ROOT}/.pool.lock" 2>/dev/null || true
+}
+
+pool_append_unique() {
+  url="$1"
+  pool_lock "$WARP_ROOT"
+  tmp="$WARP_POOL_FILE.add.$$"
+  if [ -f "$WARP_POOL_FILE" ] && grep -qxF "$url" "$WARP_POOL_FILE" 2>/dev/null; then
+    :
+  else
+    { [ -f "$WARP_POOL_FILE" ] && cat "$WARP_POOL_FILE"; echo "$url"; } > "$tmp" && mv "$tmp" "$WARP_POOL_FILE" || rm -f "$tmp"
+  fi
+  pool_unlock "$WARP_ROOT"
+}
 
 warp_start_tunnel() {
   # $1 = slot number (0-based). Prints nothing; returns 0 when the tunnel is verified.
@@ -79,7 +111,7 @@ warp_start_tunnel() {
     trace="$(curl -fsS --max-time 6 --socks5-hostname "127.0.0.1:${port}" https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null || true)"
     if printf '%s' "$trace" | grep -Eq '^warp=(on|plus)'; then
       echo "[Petik] WARP tunnel $slot ready on port $port (egress $(printf '%s' "$trace" | sed -n 's/^ip=//p' | head -n 1))"
-      echo "socks5h://127.0.0.1:${port}" >> "$WARP_POOL_FILE"
+      pool_append_unique "socks5h://127.0.0.1:${port}"
       return 0
     fi
     i=$((i + 1))
